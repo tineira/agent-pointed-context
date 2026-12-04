@@ -6,7 +6,7 @@ name: Publish @tineira/apc-* to npm
 # the explicit `--tag next` below: pnpm and npm ignore publishConfig.tag.
 #
 # - A tag `apc-v<version>` on a commit of main publishes that version (job `publish`, in the GitHub environment
-#   `npm-publish`). The four package.json versions must be that version and match APC_STANDARD_VERSION
+#   `npm-publish`). The four package.json versions must be that version, with the same major and minor as APC_STANDARD_VERSION and a patch at or above its patch
 #   (scripts/check-packages.mjs), and the tagged commit must be on main.
 # - Running it by hand (workflow_dispatch) is a dry run (job `dry-run`): no OIDC token, nothing published.
 #
