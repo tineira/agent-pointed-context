@@ -57,8 +57,32 @@ export interface EventsCallbackShape {
   pathSuffix: RegExp;
 }
 
-/** Use the returned URL for both the subscription key and the POST. The shapes are host configuration. */
-export function checkCallback(raw: unknown, shapes: readonly EventsCallbackShape[]): URL | null {
+/**
+ * Open callbacks (TIN-1369): besides its pinned shapes, the host accepts any public HTTPS callback, so a new client
+ * that implements MCP Events needs no configuration. `refuse` lists hostnames the host must never call, such as its
+ * own; each also refuses its subdomains. A callback outside the shapes is `known: false`, and the host budgets it apart.
+ */
+export interface EventsOpenCallbacks {
+  refuse: readonly string[];
+}
+
+/** Top-level labels of names that are local, reserved or not on the public internet (RFC 6761, RFC 6762, RFC 7686, RFC 8375). */
+const PRIVATE_TLDS = new Set(["localhost", "local", "internal", "test", "example", "invalid", "arpa", "onion", "lan", "home", "corp", "intranet", "private"]);
+const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
+
+/** A public DNS name: two labels or more, letters, digits and hyphens only, an alphabetic top level, nothing local or refused. */
+function openHost(hostname: string, refuse: readonly string[]): boolean {
+  const labels = hostname.split(".");
+  const top = labels[labels.length - 1]!;
+  if (hostname.length > 253 || labels.length < 2 || !labels.every((label) => LABEL.test(label))) return false;
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(top) || PRIVATE_TLDS.has(top)) return false;
+  return !refuse.some((name) => {
+    const own = name.toLowerCase();
+    return hostname === own || hostname.endsWith(`.${own}`);
+  });
+}
+
+function parseCallback(raw: unknown): URL | null {
   if (typeof raw !== "string") return null;
   let url: URL;
   try {
@@ -68,14 +92,36 @@ export function checkCallback(raw: unknown, shapes: readonly EventsCallbackShape
   }
   if (url.protocol !== "https:" || url.port || url.username || url.password || url.href.length > 2048) return null;
   if (url.href.includes("#") || url.href.includes("?")) return null;
-  // The parser normalizes IPv4 spellings and brackets IPv6. A callback shape always names a DNS host.
+  // The parser normalizes IPv4 spellings and brackets IPv6. A callback always names a DNS host.
   if (/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) || url.hostname.startsWith("[") || url.hostname.endsWith(".")) return null;
+  return url;
+}
+
+function matchesShape(url: URL, shapes: readonly EventsCallbackShape[]): boolean {
   return shapes.some(({ hostname, pathPrefix, pathSuffix }) => {
     if (url.hostname !== hostname || !pathPrefix.startsWith("/") || !url.pathname.startsWith(pathPrefix)) return false;
     const suffix = url.pathname.slice(pathPrefix.length);
     const pattern = new RegExp(`^(?:${pathSuffix.source})$`, pathSuffix.flags.replace(/[gmy]/g, ""));
     return pattern.test(suffix);
-  }) ? url : null;
+  });
+}
+
+/**
+ * Use the returned URL for both the subscription key and the POST. The shapes are host configuration. With `open`,
+ * a callback outside every shape passes too when its host is public and not refused, but never one on a shape's own
+ * hostname: a pinned host takes only its shape.
+ */
+export function checkCallback(raw: unknown, shapes: readonly EventsCallbackShape[], open?: EventsOpenCallbacks): URL | null {
+  const url = parseCallback(raw);
+  if (!url) return null;
+  if (matchesShape(url, shapes)) return url;
+  if (!open || shapes.some(({ hostname }) => hostname === url.hostname)) return null;
+  return openHost(url.hostname, open.refuse) ? url : null;
+}
+
+/** A callback that matches a pinned shape, as opposed to one accepted only by open callbacks. */
+export function callbackKnown(url: URL, shapes: readonly EventsCallbackShape[]): boolean {
+  return matchesShape(url, shapes);
 }
 
 function decodeSecret(raw: unknown): Uint8Array | null {
@@ -423,12 +469,12 @@ async function matchesChallenge(response: Response, challenge: string, signal: A
   }
 }
 
-/** The caller has already reserved a slot. Recheck the callback shape immediately before fetch. */
+/** The caller has already reserved a slot. Recheck the callback (shape, or open host) immediately before fetch. */
 export async function verifyCallback(
   url: string, shapes: readonly EventsCallbackShape[], bytes: Uint8Array, subscriptionId: string,
-  nowSec: number, signal: AbortSignal,
+  nowSec: number, signal: AbortSignal, open?: EventsOpenCallbacks,
 ): Promise<EventsCallbackFailure | null> {
-  const callback = checkCallback(url, shapes);
+  const callback = checkCallback(url, shapes, open);
   if (!callback) return "challenge_failed";
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), EVENTS_VERIFY_DEADLINE_MS);
@@ -479,8 +525,13 @@ export interface ApcEventsOptions {
   /** The current earliest grant or sandbox expiry in Unix milliseconds. */
   expiresAt(): number;
   shapes: readonly EventsCallbackShape[];
-  /** Spend the local and global Events verification budgets for this grant and callback host. */
-  takeSlot(scope: { kind: "verification"; principal: string; host: string }): boolean | Promise<boolean>;
+  /** Accept any public HTTPS callback besides the shapes (TIN-1369). Then `shapes` may be empty. */
+  openCallbacks?: EventsOpenCallbacks;
+  /**
+   * Spend the local and global Events verification budgets for this grant and callback host. `known` is false for a
+   * callback accepted only by `openCallbacks`: budget it apart, so open callbacks never use up the shapes' budget.
+   */
+  takeSlot(scope: { kind: "verification"; principal: string; host: string; known: boolean }): boolean | Promise<boolean>;
   /** The host's fixed product name. */
   appName: string;
   /** The HTTP request's signal, in addition to the MCP SDK's cancellation signal. Required (P3-6). */
@@ -525,13 +576,14 @@ function subscriptionId(principal: string, url: URL | null, params: Record<strin
 
 /** Install the experimental methods before connect. The host only calls this when its Events flag is on. */
 export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOptions): void {
-  if (opts.shapes.length === 0) throw new Error("MCP Events requires pinned callback shapes");
+  if (opts.shapes.length === 0 && !opts.openCallbacks) throw new Error("MCP Events requires pinned callback shapes or open callbacks");
+  if (opts.openCallbacks && !Array.isArray(opts.openCallbacks.refuse)) throw new Error("Open callbacks need the hostnames to refuse");
   if (!(opts.signal instanceof AbortSignal)) throw new Error("MCP Events requires the HTTP request's signal");
   if (!(opts.store.inflight instanceof EventsInflight)) throw new Error("MCP Events requires the Durable Object's EventsInflight");
   if (!opts.isDirect) return;
   const sdk = "server" in server ? server.server : server;
   sdk.registerCapabilities({ events: {} } as Parameters<Server["registerCapabilities"]>[0]);
-  const { principal, secretHash, store, shapes, signal: requestSignal } = opts;
+  const { principal, secretHash, store, shapes, openCallbacks: open, signal: requestSignal } = opts;
   const requests = new WeakSet<RequestInfo>();
   let seenWithoutRequestInfo = false;
   const pending = store.inflight.subscribes;
@@ -577,7 +629,7 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     // The grant hash was computed before setup. Parse and normalize the key and hash it before any await.
     const params = record(raw);
     const delivery = record(params?.delivery);
-    const url = checkCallback(delivery?.url, shapes);
+    const url = checkCallback(delivery?.url, shapes, open);
     const id = subscriptionId(principal, url, params);
 
     authorize(request);
@@ -612,10 +664,10 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     try {
       let verifiedAt = cached?.verified_at ?? -Infinity;
       if (verifiedAt + EVENTS_VERIFIED_MS < now + EVENTS_MIN_TTL_MS) {
-        const allowed = await opts.takeSlot({ kind: "verification", principal, host: url.hostname });
+        const allowed = await opts.takeSlot({ kind: "verification", principal, host: url.hostname, known: callbackKnown(url, shapes) });
         recheck();
         if (!allowed) throw new EventsError(-32025, "Event verification limit reached", { limit: "verifications" });
-        const failure = await verifyCallback(url.href, shapes, bytes, id, Math.floor(opts.now() / 1000), signal);
+        const failure = await verifyCallback(url.href, shapes, bytes, id, Math.floor(opts.now() / 1000), signal, open);
         recheck();
         if (failure) throw new EventsError(EVENTS_CALLBACK_ERROR, "Callback verification failed", { reason: failure });
         verifiedAt = opts.now();
@@ -647,7 +699,7 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
   function unsubscribe(raw: unknown, signal: AbortSignal) {
     authorize(signal);
     const params = record(raw);
-    const url = checkCallback(record(params?.delivery)?.url, shapes);
+    const url = checkCallback(record(params?.delivery)?.url, shapes, open);
     if (typeof params?.name !== "string" || !emptyArguments(argumentsOf(params)) || !url) invalidParams();
     const id = subscriptionId(principal, url, params);
     if (id) {

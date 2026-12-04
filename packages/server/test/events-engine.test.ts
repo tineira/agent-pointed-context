@@ -10,7 +10,7 @@ import { Webhook } from "standardwebhooks";
 import {
   EVENTS_DAY_MAX, EVENTS_DEFER_MAX_MS, EVENTS_GAP_MS, EVENTS_RETRY_MS, EVENTS_SETTLE_MS, EVENTS_SUSPEND_AFTER,
   EVENTS_VERIFIED_MS, EventsEngine, EventsInflight, eventsOutcome, kvEventsStore, liveEventSubscriptions, PIN_EVENT,
-  type EventsEngineOptions,
+  type EventsEngineOptions, type EventsOpenCallbacks,
   type EventsHost, type EventsRow, type PinEventKind,
 } from "../src/events-entry.ts";
 import { kvWakeStore, sqlKv } from "../src/index.ts";
@@ -41,7 +41,7 @@ function barrier() {
   return { reached, open };
 }
 
-function setup(t: TestContext) {
+function setup(t: TestContext, options: Partial<EventsEngineOptions> = {}) {
   t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: START });
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
@@ -56,20 +56,22 @@ function setup(t: TestContext) {
     readAt: -Infinity, changed: 0,
   };
   const slots: string[] = [];
+  const knowns: boolean[] = [];
   const host: EventsHost = {
     alive: () => state.alive,
     holds: (_grant, hash) => hash === state.hash,
     live: () => state.live,
     covered: (_grant, _source, pendingAt) => state.readAt > pendingAt,
     deferred: () => state.deferred,
-    takeSlot: (scope) => {
+    takeSlot: (scope, callback) => {
       slots.push(scope);
+      knowns.push(callback.known);
       return typeof state.slot === "function" ? state.slot() : state.slot;
     },
     arm: async () => {},
     changed: () => void state.changed++,
   };
-  const engine = new EventsEngine(store, host, { shapes, sharedScope: "events:sandbox" });
+  const engine = new EventsEngine(store, host, { shapes, sharedScope: "events:sandbox", ...options });
 
   const received: Received[] = [];
   const receiver = { status: 200 as number | (() => Promise<Response> | Response), signals: [] as AbortSignal[] };
@@ -92,7 +94,7 @@ function setup(t: TestContext) {
   /** A subscription as `events/subscribe` leaves it: verified now, active, refresh in 24 h. */
   function subscribe(n: number, more: Partial<EventsRow> = {}) {
     const now = Date.now();
-    keys.set(callback(n), n);
+    keys.set(more.url ?? callback(n), n);
     const id = `sub_${n.toString(16).padStart(16, "0")}`;
     store.upsert(GRANT, id, {
       gen: crypto.randomUUID(), url: callback(n), name: PIN_EVENT, args: {}, secret_bytes: bytes(n), grant_secret_hash: HASH,
@@ -110,7 +112,7 @@ function setup(t: TestContext) {
 
   const pin = (kind: PinEventKind = "pin") => engine.demand(GRANT, kind, "source_1");
   t.after(() => engine.stopAll());
-  return { kv, store, inflight, state, slots, engine, received, receiver, fetcher, subscribe, advance, pin };
+  return { kv, store, inflight, state, slots, knowns, engine, received, receiver, fetcher, subscribe, advance, pin };
 }
 
 test("a burst within 15 s gives one notice per subscription, signed, with data exactly { v, kind, at }", async (t) => {
@@ -690,4 +692,41 @@ test("the exported live-row helper never returns the signing bytes or the URL", 
   const rows = liveEventSubscriptions(s.store, GRANT, HASH, Date.now());
   assert.deepEqual(rows, [{ id, host: HOST, status: "active", created_at: new Date(START + 1).toISOString(), last_at: null, last_outcome: null }]);
   assert.deepEqual(Object.keys(rows[0]!), ["id", "host", "status", "created_at", "last_at", "last_outcome"]);
+});
+
+test("open callbacks (TIN-1369): a shape's POST asks for a known slot, any other public callback for an open one", async (t) => {
+  const s = setup(t, { openCallbacks: { refuse: ["apc.tineira.com"] } });
+  const known = s.subscribe(1);
+  const open = s.subscribe(2, { url: "https://hooks.client.example.org/mcp/events/2" });
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.deepEqual(s.received.map((r) => r.sub), [known, open]);
+  assert.deepEqual(s.slots, ["events", "events"]);
+  assert.deepEqual(s.knowns, [true, false]);
+});
+
+test("open callbacks: without them a stored open URL gets no slot and no POST", async (t) => {
+  const s = setup(t);
+  s.subscribe(2, { url: "https://hooks.client.example.org/mcp/events/2" });
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.equal(s.received.length, 0);
+  assert.deepEqual(s.slots, []);
+});
+
+test("open callbacks: a refused host, or a shape's host off its shape, gets no slot and no POST", async (t) => {
+  const o = setup(t, { openCallbacks: { refuse: ["apc.tineira.com"] } });
+  o.subscribe(3, { url: "https://dock.apc.tineira.com/hook" });
+  o.subscribe(4, { url: `https://${HOST}/other/path` });
+  o.pin();
+  await o.advance(EVENTS_SETTLE_MS);
+  assert.equal(o.received.length, 0);
+  assert.deepEqual(o.slots, []);
+});
+
+test("open callbacks: the engine starts with no shapes only when they are on, and needs the refuse list", (t) => {
+  const s = setup(t);
+  assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox" }), /shapes or open callbacks/);
+  assert.doesNotThrow(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: { refuse: [] } }));
+  assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: {} as EventsOpenCallbacks }), /refuse/);
 });
