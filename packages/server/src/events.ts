@@ -105,22 +105,132 @@ export interface EventsRow {
 
 export type EventsSubscription = EventsRow & { id: string };
 
-/** Keep one synchronous store instance for all MCP requests in the same Durable Object. */
+/** What an owner's page may show of a subscription (M14): the callback's host only, never its path or the secret. */
+export interface EventsSubscriptionSummary {
+  id: string;
+  host: string;
+  status: EventsRow["status"];
+  created_at: string;
+  last_at: string | null;
+  last_outcome: EventsRow["last_outcome"];
+}
+
+/** One pin notice or its retry, waiting for one subscription (TIN-1083). `gen` is the subscription's. */
+export interface EventsQueued {
+  id: string;
+  gen: string;
+  event_id: string;
+  kind: PinEventKind;
+  /** The pin's time, ISO 8601: the event's `data.at`. */
+  at: string;
+  source: string;
+  pending_at: number;
+  due: number;
+  /** 0 for the first POST, 1 for the one retry. */
+  attempt: 0 | 1;
+}
+
+/** A grant's Events schedule (`events_wake:<grant>`), the Events engine's own row: never Grok's `WakeRow`. */
+export interface EventsWakeRow {
+  due: number | null;
+  pending_at: number | null;
+  pending_kind: PinEventKind | null;
+  pending_source: string | null;
+  /** When the last notice went out, for the gap. */
+  sent_at: number | null;
+  /** At most one entry per subscription: a waiting retry, or a notice put off while the agent was calling. */
+  queue: EventsQueued[];
+  /**
+   * Per subscription id, the one event still allowed to go out (D7: a newer pin replaces it). A POST whose event is
+   * no longer here is not sent. Missing in rows written before TIN-1083's fix round: nothing is current.
+   */
+  current?: Record<string, string>;
+}
+
+interface PendingSubscribe {
+  gen: string;
+  id: string;
+  controller: AbortController;
+}
+
+/**
+ * What only memory holds of one Durable Object's Events: the subscribe in flight per grant (M4) and the event POSTs
+ * in flight (M14). Make one per Durable Object, as `InflightCalls`, and pass the same one to every `kvEventsStore`
+ * built in that object, so a store made per request still shares the marker and the aborts.
+ */
+export class EventsInflight {
+  /** @internal */
+  readonly subscribes = new Map<string, PendingSubscribe>();
+  /** @internal Per grant, per subscription id: the POST in flight. */
+  readonly deliveries = new Map<string, Map<string, AbortController>>();
+
+  /** Abort the grant's subscribe (only for `id` when given) and its POSTs (only to `id` when given). */
+  abort(principal: string, id?: string): void {
+    const marker = this.subscribes.get(principal);
+    if (marker && (id === undefined || marker.id === id)) {
+      this.subscribes.delete(principal);
+      marker.controller.abort();
+    }
+    const posts = this.deliveries.get(principal);
+    for (const [sub, controller] of [...(posts ?? [])]) {
+      if (id !== undefined && sub !== id) continue;
+      posts!.delete(sub);
+      controller.abort();
+    }
+    if (posts && posts.size === 0) this.deliveries.delete(principal);
+  }
+
+  /** Abort everything in flight: the sandbox or the dock ended. */
+  abortAll(): void {
+    for (const principal of new Set([...this.subscribes.keys(), ...this.deliveries.keys()])) this.abort(principal);
+  }
+}
+
+/** A day's count of Events POSTs in one local scope (`events:<grant>`, `events:<sandbox>`). */
+export interface EventsBudget {
+  day: string;
+  count: number;
+}
+
+/** Synchronous, like `WakeStore`. Every store of one Durable Object shares one `inflight`. */
 export interface EventsStore {
+  readonly inflight: EventsInflight;
   list(principal: string): EventsSubscription[];
   get(principal: string, id: string): EventsRow | null;
   upsert(principal: string, id: string, row: EventsRow): void;
+  /** Also aborts the subscription's subscribe and POST in flight. */
   remove(principal: string, id: string): void;
-  /** Custom stores call `abortApcEventSubscribes` when purging a grant. */
+  /** The grant ended: its subscriptions and schedule go and what is in flight for it is aborted, synchronously. */
   purge(principal: string): void;
   sweep(now: number): void;
+  /** Everything goes (Start over, expiry), what is in flight included. */
+  removeAll(): void;
+  schedule(principal: string): EventsWakeRow | null;
+  setSchedule(principal: string, row: EventsWakeRow): void;
+  /** The grants with something due, and the earliest due time of each. */
+  pendingSchedules(): Array<{ principal: string; due: number }>;
+  budget(scope: string): EventsBudget | null;
+  setBudget(scope: string, budget: EventsBudget): void;
 }
 
 const ROW = "events_sub:";
+const WAKE_ROW = "events_wake:";
+const BUDGET = "events_budget:";
 const grantPrefix = (principal: string) => `${ROW}${encodeURIComponent(principal)}:`;
 
-/** The bytes round-trip through ApcKv as a JSON array of octets. */
-export function kvEventsStore(kv: ApcKv): EventsStore {
+/** The earliest time a schedule row needs the engine, or null. */
+export function eventsScheduleDue(row: EventsWakeRow): number | null {
+  let due = row.pending_at !== null ? row.due : null;
+  for (const entry of row.queue) if (due === null || entry.due < due) due = entry.due;
+  return due;
+}
+
+/**
+ * The bytes round-trip through ApcKv as a JSON array of octets. `inflight` is the Durable Object's own: the marker
+ * and the aborts live there, not in this store object, so a host may build the store per request.
+ */
+export function kvEventsStore(kv: ApcKv, inflight: EventsInflight): EventsStore {
+  if (!(inflight instanceof EventsInflight)) throw new Error("kvEventsStore needs the Durable Object's EventsInflight");
   function read(raw: string | null): EventsRow | null {
     if (raw === null) return null;
     try {
@@ -133,8 +243,18 @@ export function kvEventsStore(kv: ApcKv): EventsStore {
       return null;
     }
   }
+  function json<T>(raw: string | null): T | null {
+    if (raw === null) return null;
+    try {
+      return JSON.parse(raw) as T;
+    } catch {
+      return null;
+    }
+  }
+  const wakeKey = (principal: string) => WAKE_ROW + encodeURIComponent(principal);
 
-  const store: EventsStore = {
+  return {
+    inflight,
     list: (principal) => {
       const prefix = grantPrefix(principal);
       const subscriptions: EventsSubscription[] = [];
@@ -153,12 +273,13 @@ export function kvEventsStore(kv: ApcKv): EventsStore {
       }));
     },
     remove: (principal, id) => {
-      abortSubscribe(store, principal, id);
+      inflight.abort(principal, id);
       kv.delete(grantPrefix(principal) + id);
     },
     purge: (principal) => {
-      abortApcEventSubscribes(store, principal);
+      inflight.abort(principal);
       for (const [key] of kv.list(grantPrefix(principal))) kv.delete(key);
+      kv.delete(wakeKey(principal));
     },
     sweep: (now) => {
       for (const [key, raw] of kv.list(ROW)) {
@@ -166,31 +287,66 @@ export function kvEventsStore(kv: ApcKv): EventsStore {
         if (!row || row.refresh_before <= now) kv.delete(key);
       }
     },
+    removeAll: () => {
+      inflight.abortAll();
+      for (const prefix of [ROW, WAKE_ROW]) for (const [key] of kv.list(prefix)) kv.delete(key);
+    },
+    schedule: (principal) => json<EventsWakeRow>(kv.get(wakeKey(principal))),
+    setSchedule: (principal, row) => kv.put(wakeKey(principal), JSON.stringify(row)),
+    pendingSchedules: () => {
+      const out: Array<{ principal: string; due: number }> = [];
+      for (const [key, raw] of kv.list(WAKE_ROW)) {
+        const row = json<EventsWakeRow>(raw);
+        const due = row && Array.isArray(row.queue) ? eventsScheduleDue(row) : null;
+        if (due !== null) out.push({ principal: decodeURIComponent(key.slice(WAKE_ROW.length)), due });
+      }
+      return out;
+    },
+    budget: (scope) => json<EventsBudget>(kv.get(BUDGET + scope)),
+    setBudget: (scope, budget) => kv.put(BUDGET + scope, JSON.stringify(budget)),
   };
-  return store;
 }
 
-interface PendingSubscribe {
-  gen: string;
-  id: string;
-  controller: AbortController;
+/**
+ * The grant's live subscriptions (P3-5), in the page's shape only: unexpired, bound to the secret the grant holds now,
+ * oldest first, and never the signing bytes or the URL. `secretHash` is that secret's hash, or a check of a hash
+ * against the live grant. Lapsed rows and rows of a rotated secret are left out.
+ */
+export function liveEventSubscriptions(
+  store: EventsStore, principal: string, secretHash: string | ((hash: string) => boolean), now: number,
+): EventsSubscriptionSummary[] {
+  const holds = typeof secretHash === "string" ? (hash: string) => hash === secretHash : secretHash;
+  return store.list(principal)
+    .filter((row) => row.refresh_before > now && holds(row.grant_secret_hash))
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .flatMap((row) => eventsSubscriptionSummary(row) ?? []);
 }
 
-// The per-object store owns the identity of this in-memory state across stateless MCP servers.
-const pendingByStore = new WeakMap<EventsStore, Map<string, PendingSubscribe>>();
+/** The page's shape of a subscription: no `secret_bytes`, no URL path, only the callback's host. Null if unreadable. */
+export function eventsSubscriptionSummary(sub: Pick<EventsSubscription, "id" | "url" | "status" | "created_at" | "last_at" | "last_outcome">): EventsSubscriptionSummary | null {
+  let host: string;
+  try {
+    host = new URL(sub.url).hostname;
+  } catch {
+    return null;
+  }
+  const iso = (ms: number | null) => (ms === null || !Number.isFinite(ms) ? null : new Date(ms).toISOString());
+  const created = iso(sub.created_at);
+  if (!host || created === null) return null;
+  return { id: sub.id, host, status: sub.status, created_at: created, last_at: iso(sub.last_at), last_outcome: sub.last_outcome };
+}
 
 function abortSubscribe(store: EventsStore, principal: string, id?: string): void {
-  const pending = pendingByStore.get(store);
-  const marker = pending?.get(principal);
-  if (!pending || !marker || (id !== undefined && marker.id !== id)) return;
-  pending.delete(principal);
+  const marker = store.inflight.subscribes.get(principal);
+  if (!marker || (id !== undefined && marker.id !== id)) return;
+  store.inflight.subscribes.delete(principal);
   marker.controller.abort();
 }
 
 /** Abort before purging a grant's rows. On sandbox expiry, omit the principal to abort all verifications. */
 export function abortApcEventSubscribes(store: EventsStore, principal?: string): void {
   if (principal !== undefined) return abortSubscribe(store, principal);
-  for (const grant of pendingByStore.get(store)?.keys() ?? []) abortSubscribe(store, grant);
+  for (const grant of [...store.inflight.subscribes.keys()]) abortSubscribe(store, grant);
 }
 
 /** Standard Webhooks v1, over the exact UTF-8 body that will be sent. */
@@ -327,8 +483,8 @@ export interface ApcEventsOptions {
   takeSlot(scope: { kind: "verification"; principal: string; host: string }): boolean | Promise<boolean>;
   /** The host's fixed product name. */
   appName: string;
-  /** The HTTP request's signal, in addition to the MCP SDK's cancellation signal. */
-  signal?: AbortSignal;
+  /** The HTTP request's signal, in addition to the MCP SDK's cancellation signal. Required (P3-6). */
+  signal: AbortSignal;
 }
 
 class EventsError extends Error {
@@ -346,6 +502,11 @@ function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
 }
 
+/** A missing `arguments` is `{}` (P3-3): the key and the id are the same either way. */
+function argumentsOf(params: Record<string, unknown> | null): unknown {
+  return params && params.arguments === undefined ? {} : params?.arguments;
+}
+
 function emptyArguments(value: unknown): boolean {
   const args = record(value);
   return args !== null && Object.keys(args).length === 0;
@@ -357,7 +518,7 @@ function invalidParams(): never {
 
 /** `apc.pin` has no arguments. A validated empty object is always serialized canonically. */
 function subscriptionId(principal: string, url: URL | null, params: Record<string, unknown> | null): string | null {
-  if (!url || params?.name !== PIN_EVENT || !emptyArguments(params.arguments)) return null;
+  if (!url || params?.name !== PIN_EVENT || !emptyArguments(argumentsOf(params))) return null;
   const key = JSON.stringify([principal, url.href, PIN_EVENT, {}]);
   return `sub_${createHash("sha256").update(key).digest("hex").slice(0, 16)}`;
 }
@@ -365,14 +526,15 @@ function subscriptionId(principal: string, url: URL | null, params: Record<strin
 /** Install the experimental methods before connect. The host only calls this when its Events flag is on. */
 export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOptions): void {
   if (opts.shapes.length === 0) throw new Error("MCP Events requires pinned callback shapes");
+  if (!(opts.signal instanceof AbortSignal)) throw new Error("MCP Events requires the HTTP request's signal");
+  if (!(opts.store.inflight instanceof EventsInflight)) throw new Error("MCP Events requires the Durable Object's EventsInflight");
   if (!opts.isDirect) return;
   const sdk = "server" in server ? server.server : server;
   sdk.registerCapabilities({ events: {} } as Parameters<Server["registerCapabilities"]>[0]);
   const { principal, secretHash, store, shapes, signal: requestSignal } = opts;
   const requests = new WeakSet<RequestInfo>();
   let seenWithoutRequestInfo = false;
-  const pending = pendingByStore.get(store) ?? new Map<string, PendingSubscribe>();
-  pendingByStore.set(store, pending);
+  const pending = store.inflight.subscribes;
 
   // The web-standard transport passes the same requestInfo to all messages in one HTTP POST.
   function once(info: RequestInfo | undefined): void {
@@ -422,7 +584,7 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     noWebhook();
     if (typeof params?.name !== "string") invalidParams();
     if (params.name !== PIN_EVENT) throw new EventsError(-32023, "Unknown event", { kind: "event" });
-    if (!emptyArguments(params.arguments) || !delivery) invalidParams();
+    if (!emptyArguments(argumentsOf(params)) || !delivery) invalidParams();
     if (delivery.mode !== "webhook") throw new EventsError(-32026, "Unsupported event delivery mode");
     if (!url || !id) invalidParams();
     const bytes = decodeSecret(delivery.secret);
@@ -486,12 +648,13 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     authorize(signal);
     const params = record(raw);
     const url = checkCallback(record(params?.delivery)?.url, shapes);
-    if (typeof params?.name !== "string" || !emptyArguments(params.arguments) || !url) invalidParams();
+    if (typeof params?.name !== "string" || !emptyArguments(argumentsOf(params)) || !url) invalidParams();
     const id = subscriptionId(principal, url, params);
     if (id) {
+      // P3-2: an unsubscribe cancels a subscribe of its key in flight, so a first subscribe being verified leaves no row.
+      abortSubscribe(store, principal, id);
       const row = store.get(principal, id);
       if (row?.grant_secret_hash === secretHash && row.url === url.href && row.name === PIN_EVENT && emptyArguments(row.args) && row.refresh_before > opts.now()) {
-        abortSubscribe(store, principal, id);
         store.remove(principal, id);
         return {};
       }
@@ -506,7 +669,7 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
   ] as const) {
     sdk.setRequestHandler(z.object({ method: z.literal(method), params: z.unknown().optional() }), async ({ params }, extra) => {
       once(extra.requestInfo);
-      const signal = requestSignal ? AbortSignal.any([requestSignal, extra.signal]) : extra.signal;
+      const signal = AbortSignal.any([requestSignal, extra.signal]);
       try {
         return await handle(params, signal);
       } catch (error) {
