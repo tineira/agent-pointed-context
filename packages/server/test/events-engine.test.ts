@@ -9,7 +9,8 @@ import { test, type TestContext } from "node:test";
 import { Webhook } from "standardwebhooks";
 import {
   EVENTS_DAY_MAX, EVENTS_DEFER_MAX_MS, EVENTS_GAP_MS, EVENTS_RETRY_MS, EVENTS_SETTLE_MS, EVENTS_SUSPEND_AFTER,
-  EVENTS_VERIFIED_MS, EventsEngine, EventsInflight, eventsOutcome, kvEventsStore, kvWakeStore, PIN_EVENT, sqlKv,
+  EVENTS_VERIFIED_MS, EventsEngine, EventsInflight, eventsOutcome, kvEventsStore, kvWakeStore, liveEventSubscriptions, PIN_EVENT, sqlKv,
+  type EventsEngineOptions,
   type EventsHost, type EventsRow, type PinEventKind,
 } from "../src/index.ts";
 
@@ -24,6 +25,8 @@ const HASH = "a".repeat(64);
 const START = Date.parse("2026-12-03T12:00:00.000Z");
 
 interface Received {
+  /** When the receiver got it (the mocked clock). */
+  time: number;
   url: string;
   sub: string;
   eventId: string;
@@ -80,7 +83,7 @@ function setup(t: TestContext) {
     const headers = new Headers(init.headers);
     // The reference library checks the signature and the timestamp against the (mocked) clock.
     const body = new Webhook(whsec(fill)).verify(String(init.body), Object.fromEntries(headers)) as Received["body"];
-    received.push({ url, sub: headers.get("x-mcp-subscription-id")!, eventId: headers.get("webhook-id")!, timestamp: headers.get("webhook-timestamp")!, body });
+    received.push({ time: Date.now(), url, sub: headers.get("x-mcp-subscription-id")!, eventId: headers.get("webhook-id")!, timestamp: headers.get("webhook-timestamp")!, body });
     const answer = receiver.status;
     return typeof answer === "number" ? new Response(null, { status: answer }) : answer();
   });
@@ -438,15 +441,17 @@ test("stopAll(true) aborts and forgets everything; the alarm delivers what lost 
   assert.equal(s.engine.nextDue(), null);
 });
 
-test("a call in flight defers the notice, for at most 60 s after the pin", async (t) => {
+test("a call in flight defers the notice, for at most 60 s after the pin, and no later", async (t) => {
   const s = setup(t);
   s.subscribe(1);
   s.state.deferred = true;
+  const pinnedAt = Date.now();
   s.pin();
   await s.advance(EVENTS_DEFER_MAX_MS - 1);
   assert.equal(s.received.length, 0);
-  await s.advance(EVENTS_DEFER_MAX_MS);
-  assert.equal(s.received.length, 1, "goes anyway once the cap has passed");
+  await s.advance(1);
+  assert.equal(s.received.length, 1, "goes at +60 s, once the cap is reached");
+  assert.equal(s.received[0]!.time, pinnedAt + EVENTS_DEFER_MAX_MS);
 });
 
 test("local budgets: events:<grant> and the shared events: scope, 200 a day, counted before the POST; Grok's are untouched", async (t) => {
@@ -486,7 +491,7 @@ test("local budgets: events:<grant> and the shared events: scope, 200 a day, cou
   assert.deepEqual(wakeKeys, []);
   assert.equal(kvWakeStore(s.kv).budget(GRANT), null);
   assert.throws(() => new EventsEngine(s.store, { } as EventsHost, { shapes, sharedScope: "sandbox" }), /events:/);
-  assert.throws(() => new EventsEngine(s.store, { } as EventsHost, { shapes: [] }), /shapes/);
+  assert.throws(() => new EventsEngine(s.store, { } as EventsHost, { shapes: [], sharedScope: "events:sandbox" }), /shapes/);
 });
 
 test("view shows the host only, never the URL path or the secret, and leaves out lapsed and rotated rows", async (t) => {
@@ -502,4 +507,186 @@ test("view shows the host only, never the URL path or the secret, and leaves out
   s.state.hash = "d".repeat(64);
   assert.deepEqual(s.engine.view(GRANT), []);
   assert.equal(s.engine.hasSubscriptions(GRANT), false);
+});
+
+// ---- fix round 1 (PR #267 reviews) ----
+
+/** Run the microtasks and immediates a tick started, without moving the mocked clock. */
+const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+test("a retry held on its slot is never sent once a newer pin replaced it (D7)", async (t) => {
+  const s = setup(t);
+  s.subscribe(1);
+  let first = true;
+  s.receiver.status = () => {
+    const status = first ? 503 : 200;
+    first = false;
+    return new Response(null, { status });
+  };
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.equal(s.received.length, 1);
+  const old = s.received[0]!.eventId;
+  const held = barrier();
+  const release = barrier();
+  s.state.slot = () => {
+    held.open();
+    return release.reached.then(() => true);
+  };
+  t.mock.timers.tick(EVENTS_RETRY_MS);
+  await held.reached;
+  s.pin();
+  s.state.slot = true;
+  release.open();
+  await s.engine.idle();
+  assert.equal(s.received.length, 1, "the replaced retry is not sent");
+  await s.advance(EVENTS_GAP_MS);
+  assert.equal(s.received.length, 2);
+  assert.notEqual(s.received[1]!.eventId, old);
+  assert.equal(s.received.filter((r) => r.eventId === old).length, 1, "the old eventId went out once only");
+});
+
+test("stopAll, stopAll(true) and purge end a fan-out whose first POST waits on its slot: no sibling asks or sends", async (t) => {
+  for (const stop of ["stopAll", "stopAll(true)", "purge"] as const) {
+    await t.test(stop, async (t) => {
+      const s = setup(t);
+      s.subscribe(1);
+      const second = s.subscribe(2);
+      const held = barrier();
+      const release = barrier();
+      s.state.slot = () => {
+        held.open();
+        return release.reached.then(() => true);
+      };
+      s.pin();
+      t.mock.timers.tick(EVENTS_SETTLE_MS);
+      await held.reached;
+      if (stop === "stopAll") s.engine.stopAll();
+      else if (stop === "stopAll(true)") s.engine.stopAll(true);
+      else s.engine.purge(GRANT);
+      release.open();
+      await s.engine.idle();
+      assert.equal(s.slots.length, 1, "the second subscription never asks for a slot");
+      assert.equal(s.fetcher.mock.callCount(), 0);
+      if (stop === "stopAll") assert.equal(s.store.get(GRANT, second)?.last_outcome, null, "and no outcome is written");
+    });
+  }
+});
+
+test("the 15 s gap runs from POSTs actually sent: a slow slot doesn't shorten it, a refused slot doesn't move it", async (t) => {
+  const s = setup(t);
+  s.subscribe(1);
+  const SLOW = 8_000;
+  s.state.slot = () => new Promise<boolean>((resolve) => setTimeout(() => resolve(true), SLOW));
+  s.pin();
+  t.mock.timers.tick(EVENTS_SETTLE_MS);
+  await flush();
+  t.mock.timers.tick(SLOW);
+  await s.engine.idle();
+  assert.equal(s.received.length, 1);
+  const firstAt = s.received[0]!.time;
+  assert.equal(firstAt, START + EVENTS_SETTLE_MS + SLOW);
+  s.state.slot = true;
+  s.pin();
+  await s.advance(EVENTS_GAP_MS * 2);
+  assert.equal(s.received.length, 2);
+  assert.ok(s.received[1]!.time - firstAt >= EVENTS_GAP_MS, `${s.received[1]!.time - firstAt} ms apart`);
+
+  // A refused slot sends nothing and leaves the clock where the last POST put it.
+  await s.advance(EVENTS_GAP_MS);
+  s.state.slot = false;
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.equal(s.received.length, 2);
+  s.state.slot = true;
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.equal(s.received.length, 3, "the next notice is not pushed back by the refused one");
+});
+
+test("a receiver that always answers 503 is suspended after 5 failed POSTs although new pins keep replacing the retries", async (t) => {
+  const s = setup(t);
+  const id = s.subscribe(1);
+  s.receiver.status = 503;
+  for (let i = 0; i < 40 && s.store.get(GRANT, id)!.status === "active"; i++) {
+    s.pin();
+    await s.advance(4_000);
+  }
+  const row = s.store.get(GRANT, id)!;
+  assert.equal(row.status, "suspended");
+  assert.equal(row.fails, EVENTS_SUSPEND_AFTER);
+  assert.equal(s.received.length, EVENTS_SUSPEND_AFTER, "suspended after exactly 5 failed POSTs");
+  assert.equal(row.last_code, 503);
+  s.pin();
+  await s.advance(EVENTS_GAP_MS * 2);
+  assert.equal(s.received.length, EVENTS_SUSPEND_AFTER);
+});
+
+test("a failed event counts once: its failed retry does not count it again, and a 2xx resets the count", async (t) => {
+  const s = setup(t);
+  const id = s.subscribe(1);
+  s.receiver.status = 500;
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  await s.advance(EVENTS_RETRY_MS);
+  assert.equal(s.received.length, 2);
+  assert.equal(s.store.get(GRANT, id)!.fails, 1);
+  s.receiver.status = 200;
+  s.pin();
+  await s.advance(EVENTS_GAP_MS);
+  assert.equal(s.store.get(GRANT, id)!.fails, 0);
+});
+
+test("EventsEngine requires a shared events: budget scope", (t) => {
+  const s = setup(t);
+  for (const sharedScope of [undefined, "", "sandbox", "events:"]) {
+    assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes, sharedScope } as unknown as EventsEngineOptions), /shared budget scope/, String(sharedScope));
+  }
+});
+
+test("delivery passes and alarms sweep lapsed rows and the grant's rows of a rotated secret, with their secret bytes", async (t) => {
+  const s = setup(t);
+  s.subscribe(1);
+  s.subscribe(2, { grant_secret_hash: "c".repeat(64) });
+  s.subscribe(3, { refresh_before: Date.now() + 1_000 });
+  const raw = () => s.kv.list("events_sub:").map(([key]) => key.split(":").at(-1));
+  assert.equal(raw().length, 3);
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.deepEqual(raw(), ["sub_0000000000000001"], "the delivery pass swept the rotated and the lapsed rows");
+  s.store.upsert(GRANT, "sub_lapsing", { ...s.store.get(GRANT, "sub_0000000000000001")!, refresh_before: Date.now() + 1 });
+  await s.advance(2);
+  s.engine.deliverDue();
+  await s.engine.idle();
+  assert.deepEqual(raw(), ["sub_0000000000000001"], "the alarm swept the lapsed row");
+});
+
+test("a stale retry is dropped before it asks for a global slot", async (t) => {
+  for (const change of ["removed", "resubscribed", "suspended"] as const) {
+    await t.test(change, async (t) => {
+      const s = setup(t);
+      const id = s.subscribe(1);
+      s.receiver.status = 503;
+      s.pin();
+      await s.advance(EVENTS_SETTLE_MS);
+      assert.equal(s.slots.length, 1);
+      const row = s.store.get(GRANT, id)!;
+      if (change === "removed") s.store.remove(GRANT, id);
+      else if (change === "resubscribed") s.store.upsert(GRANT, id, { ...row, gen: crypto.randomUUID() });
+      else s.store.upsert(GRANT, id, { ...row, status: "suspended" });
+      await s.advance(EVENTS_RETRY_MS);
+      assert.equal(s.slots.length, 1, "no slot is spent on it");
+      assert.equal(s.received.length, 1);
+      assert.equal(s.engine.nextDue(), null);
+    });
+  }
+});
+
+test("the exported live-row helper never returns the signing bytes or the URL", async (t) => {
+  const s = setup(t);
+  const id = s.subscribe(1);
+  s.subscribe(2, { grant_secret_hash: "c".repeat(64) });
+  const rows = liveEventSubscriptions(s.store, GRANT, HASH, Date.now());
+  assert.deepEqual(rows, [{ id, host: HOST, status: "active", created_at: new Date(START + 1).toISOString(), last_at: null, last_outcome: null }]);
+  assert.deepEqual(Object.keys(rows[0]!), ["id", "host", "status", "created_at", "last_at", "last_outcome"]);
 });

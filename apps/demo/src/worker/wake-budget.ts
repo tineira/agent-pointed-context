@@ -19,11 +19,12 @@ export class WakeBudget extends DurableObject<unknown> {
   /**
    * With no scope: Grok's Wake on pin counter, exactly as before. `"events"`: an Events POST. `"verify"` with the
    * callback's host: an Events verification, also under the host's limit per minute. Each scope has its own counters,
-   * so one never drains another. Any other scope is refused.
+   * so one never drains another. A finite number (an old caller's timestamp, ignored) is Grok's call too; anything
+   * else (`null`, `true`, an object, an unknown scope) is refused and charges nothing.
    */
   take(scope?: "events" | "verify", host?: string): boolean {
-    if (scope === "events" || scope === "verify") return this.takeEvents(scope, host);
-    if (typeof scope === "string") return false;
+    if (scope === "events" || scope === "verify") return this.#takeEvents(scope, host);
+    if (scope !== undefined && !(typeof scope === "number" && Number.isFinite(scope))) return false;
     const day = new Date(Date.now()).toISOString().slice(0, 10);
     const sql = this.ctx.storage.sql;
     sql.exec("delete from wake_days where day < ?", day);
@@ -34,8 +35,8 @@ export class WakeBudget extends DurableObject<unknown> {
     return rows.length === 1;
   }
 
-  /** The Events scopes, in tables of their own: Grok's `wake_days` is never read or written here. */
-  private takeEvents(scope: "events" | "verify", host: unknown): boolean {
+  /** The Events scopes, in tables of their own: Grok's `wake_days` is never read or written here. Not reachable over RPC. */
+  #takeEvents(scope: "events" | "verify", host: unknown): boolean {
     if (scope === "verify" && (typeof host !== "string" || !/^[a-z0-9.-]{1,253}$/.test(host))) return false;
     const now = new Date(Date.now()).toISOString();
     const day = now.slice(0, 10);

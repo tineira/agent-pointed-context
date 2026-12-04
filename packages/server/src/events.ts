@@ -140,6 +140,11 @@ export interface EventsWakeRow {
   sent_at: number | null;
   /** At most one entry per subscription: a waiting retry, or a notice put off while the agent was calling. */
   queue: EventsQueued[];
+  /**
+   * Per subscription id, the one event still allowed to go out (D7: a newer pin replaces it). A POST whose event is
+   * no longer here is not sent. Missing in rows written before TIN-1083's fix round: nothing is current.
+   */
+  current?: Record<string, string>;
 }
 
 interface PendingSubscribe {
@@ -303,20 +308,22 @@ export function kvEventsStore(kv: ApcKv, inflight: EventsInflight): EventsStore 
 }
 
 /**
- * The grant's live subscriptions (P3-5): unexpired and bound to the secret the grant holds now. `secretHash` is that
- * secret's hash, or a check of a hash against the live grant. Lapsed rows and rows of a rotated secret are left out.
+ * The grant's live subscriptions (P3-5), in the page's shape only: unexpired, bound to the secret the grant holds now,
+ * oldest first, and never the signing bytes or the URL. `secretHash` is that secret's hash, or a check of a hash
+ * against the live grant. Lapsed rows and rows of a rotated secret are left out.
  */
 export function liveEventSubscriptions(
   store: EventsStore, principal: string, secretHash: string | ((hash: string) => boolean), now: number,
-): EventsSubscription[] {
+): EventsSubscriptionSummary[] {
   const holds = typeof secretHash === "string" ? (hash: string) => hash === secretHash : secretHash;
   return store.list(principal)
     .filter((row) => row.refresh_before > now && holds(row.grant_secret_hash))
-    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    .sort((a, b) => a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    .flatMap((row) => eventsSubscriptionSummary(row) ?? []);
 }
 
 /** The page's shape of a subscription: no `secret_bytes`, no URL path, only the callback's host. Null if unreadable. */
-export function eventsSubscriptionSummary(sub: EventsSubscription): EventsSubscriptionSummary | null {
+export function eventsSubscriptionSummary(sub: Pick<EventsSubscription, "id" | "url" | "status" | "created_at" | "last_at" | "last_outcome">): EventsSubscriptionSummary | null {
   let host: string;
   try {
     host = new URL(sub.url).hostname;

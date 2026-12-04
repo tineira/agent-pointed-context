@@ -42,11 +42,14 @@ test("Grok's take keeps ignoring a caller's timestamp, and an unknown scope is r
   const b = budget(t);
   assert.equal(Reflect.apply(b.object.take, b.object, [Date.parse("2026-12-04T00:00:00Z")]), true);
   assert.deepEqual(b.grok(), [{ day: "2026-12-03", count: 1 }]);
-  for (const scope of ["grok", "wake", "", "EVENTS"]) assert.equal(Reflect.apply(b.object.take, b.object, [scope]), false, scope);
+  for (const scope of ["grok", "wake", "", "EVENTS", null, true, false, {}, [], NaN, Infinity, -Infinity]) {
+    assert.equal(Reflect.apply(b.object.take, b.object, [scope]), false, String(scope));
+  }
+  assert.equal(Reflect.apply(b.object.take, b.object, [0]), true, "a finite number is the old timestamp call");
   for (const host of [undefined, "", "Host.Example", "a b", "x".repeat(254), 42]) {
     assert.equal(Reflect.apply(b.object.take, b.object, ["verify", host]), false, String(host));
   }
-  assert.deepEqual(b.grok(), [{ day: "2026-12-03", count: 1 }]);
+  assert.deepEqual(b.grok(), [{ day: "2026-12-03", count: 2 }], "the refused arguments charged nothing");
   const events = b.room.db.prepare("select name from sqlite_master where name = 'events_days'").all();
   assert.ok(events.length === 0 || b.room.db.prepare("select count(*) as n from events_days").get()!.n === 0);
 });
@@ -72,4 +75,10 @@ test("the Events day resets at UTC midnight and drops old days", (t) => {
   t.mock.timers.tick(1);
   assert.equal(b.object.take("events"), true);
   assert.deepEqual(b.room.db.prepare("select scope, day, count from events_days").all().map((r) => ({ ...r })), [{ scope: "events", day: "2026-12-04", count: 1 }]);
+});
+
+test("the Events path is a true private method, out of reach over RPC", (t) => {
+  const b = budget(t);
+  assert.equal("takeEvents" in b.object, false);
+  assert.equal(Object.getOwnPropertyNames(WakeBudget.prototype).filter((name) => name !== "constructor").join(","), "take");
 });
