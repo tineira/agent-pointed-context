@@ -45,8 +45,8 @@ try {
   const eventsJs = await bundle("events");
   mf = new Miniflare(convertV4MiniflareOptions({
     workers: [
-      { name: "root", modules: true, scriptPath: rootJs, compatibilityDate: "2025-05-01", compatibilityFlags: [] },
-      { name: "events", modules: true, scriptPath: eventsJs, compatibilityDate: "2025-05-01", compatibilityFlags: ["nodejs_compat"] },
+      { name: "root", modules: true, scriptPath: rootJs, modulesRoot: tmp, compatibilityDate: "2025-05-01", compatibilityFlags: [] },
+      { name: "events", modules: true, scriptPath: eventsJs, modulesRoot: tmp, compatibilityDate: "2025-05-01", compatibilityFlags: ["nodejs_compat"] },
     ],
   }));
   const a = await (await mf.getWorker("root")).fetch("http://x/");
