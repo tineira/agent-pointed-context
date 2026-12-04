@@ -7,7 +7,7 @@ import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/
 import { Webhook } from "standardwebhooks";
 import {
   abortApcEventSubscribes, checkCallback, deliveryRequest, EVENTS_CALLBACK_ERROR, EVENTS_MAX_SUBS, EVENTS_MIN_TTL_MS,
-  EVENTS_VERIFIED_MS, EVENTS_VERIFY_DEADLINE_MS, isRedirect, kvEventsStore, newPinEventId, PIN_EVENT, pinEventData,
+  EVENTS_VERIFIED_MS, EVENTS_VERIFY_DEADLINE_MS, EventsInflight, isRedirect, kvEventsStore, newPinEventId, PIN_EVENT, pinEventData,
   registerApcEvents, secretHash, signWebhookSync, sqlKv, verifyCallback, type ApcEventsOptions,
 } from "../src/index.ts";
 
@@ -54,12 +54,13 @@ function fixture(t: TestContext, overrides: Partial<ApcEventsOptions> = {}) {
     const rows = db.prepare(query).all(...bindings);
     return { toArray: () => rows };
   } });
-  const store = kvEventsStore(kv);
+  const inflight = new EventsInflight();
+  const store = kvEventsStore(kv, inflight);
   const state = { now: Date.now(), expiresAt: Date.now() + 2 * EVENTS_VERIFIED_MS, holds: true, webhook: false };
   const opts: ApcEventsOptions = {
     store, principal, secretHash: grantHash, holds: (hash) => hash === opts.secretHash && state.holds,
     isDirect: true, hasWebhook: () => state.webhook, now: () => state.now, expiresAt: () => state.expiresAt,
-    shapes, takeSlot: () => true, appName: "Pulse", ...overrides,
+    shapes, takeSlot: () => true, appName: "Pulse", signal: new AbortController().signal, ...overrides,
   };
 
   async function request(body: unknown, more: Partial<ApcEventsOptions> = {}) {
@@ -81,7 +82,7 @@ function fixture(t: TestContext, overrides: Partial<ApcEventsOptions> = {}) {
   }
 
   const call = (method: string, args?: unknown, opts?: Partial<ApcEventsOptions>): Promise<RpcReply> => request(rpc(method, args), opts);
-  return { kv, store, state, opts, call, request };
+  return { kv, store, inflight, state, opts, call, request };
 }
 
 function echo(init: RequestInit | undefined): Response {
@@ -200,7 +201,7 @@ test("subscribe validation returns fixed codes and data before any callback", as
   const f = fixture(t);
   const fetcher = mockFetch(t, async () => { throw new Error("unexpected fetch"); });
   const valid = params();
-  for (const arg of [undefined, { ...valid, name: 3 }, { ...valid, arguments: undefined }, { ...valid, arguments: null },
+  for (const arg of [undefined, { ...valid, name: 3 }, { ...valid, arguments: null },
     { ...valid, arguments: [] }, { ...valid, arguments: { v: 1 } }, { ...valid, delivery: undefined },
     { ...valid, delivery: { ...valid.delivery, url: "https://unlisted.test/a" } },
     { ...valid, ttlMs: "10000" },
@@ -530,4 +531,65 @@ test("deliveryRequest signs synchronously and sends only the defined data keys",
   assert.deepEqual(standard.verify(String(request.body), Object.fromEntries(headers)), { eventId, name: PIN_EVENT, timestamp: at, data, cursor: null });
   const unicode = '{"example":"café"}';
   assert.equal(signWebhookSync(signingBytes(), eventId, ts, unicode), standard.sign(eventId, new Date(ts * 1000), unicode));
+});
+
+test("stores built per request over one kv share the marker and the aborts through the object's EventsInflight", { timeout: 3000 }, async (t) => {
+  const f = fixture(t);
+  assert.throws(() => kvEventsStore(f.kv, undefined as unknown as EventsInflight), /EventsInflight/);
+  const started = barrier();
+  const release = barrier();
+  let outbound: AbortSignal | null | undefined;
+  const fetcher = mockFetch(t, async (_url, init) => {
+    outbound = init?.signal;
+    started.open();
+    await release.reached;
+    return echo(init);
+  });
+  // Each request builds its own store object, as a host that calls kvEventsStore(sqlKv(sql), inflight) per request.
+  const perRequest = () => ({ store: kvEventsStore(f.kv, f.inflight) });
+  const first = f.call("events/subscribe", params(), perRequest());
+  await started.reached;
+  assertError(await f.call("events/subscribe", params(), perRequest()), -32025);
+  assert.equal(fetcher.mock.callCount(), 1);
+  kvEventsStore(f.kv, f.inflight).purge(principal);
+  assert.equal(outbound?.aborted, true);
+  release.open();
+  assertError(await first, -32024);
+  assert.deepEqual(f.store.list(principal), []);
+});
+
+test("an unsubscribe during a first subscribe's verification cancels it and leaves no row", { timeout: 3000 }, async (t) => {
+  const f = fixture(t);
+  const started = barrier();
+  const release = barrier();
+  let outbound: AbortSignal | null | undefined;
+  mockFetch(t, async (_url, init) => {
+    outbound = init?.signal;
+    started.open();
+    await release.reached;
+    return echo(init);
+  });
+  const first = f.call("events/subscribe", params());
+  await started.reached;
+  assertError(await f.call("events/unsubscribe", { name: PIN_EVENT, arguments: {}, delivery: { url: callback() } }), -32023, { kind: "subscription" });
+  assert.equal(outbound?.aborted, true);
+  release.open();
+  assertError(await first, -32024);
+  assert.deepEqual(f.store.list(principal), []);
+});
+
+test("a missing arguments is {} for subscribe and unsubscribe, with the same id", async (t) => {
+  const f = fixture(t);
+  mockFetch(t, async (_url, init) => echo(init));
+  const { arguments: _omitted, ...bare } = params();
+  const { id } = subscribed(await f.call("events/subscribe", bare));
+  assert.equal(subscribed(await f.call("events/subscribe", params())).id, id);
+  assert.deepEqual((await f.call("events/unsubscribe", { name: PIN_EVENT, delivery: { url: callback() } })).result, {});
+  assert.deepEqual(f.store.list(principal), []);
+});
+
+test("registerApcEvents requires the HTTP request's signal", (t) => {
+  const f = fixture(t);
+  const { signal: _signal, ...noSignal } = f.opts;
+  assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), noSignal as ApcEventsOptions), /signal/);
 });

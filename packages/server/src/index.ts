@@ -15,3 +15,4 @@ export * from "./dock.ts";
 export * from "./dock-secret.ts";
 export * from "./wake.ts";
 export * from "./events.ts";
+export * from "./events-engine.ts";

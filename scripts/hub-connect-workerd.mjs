@@ -6,10 +6,13 @@ import { startWorkerd } from "./lib/dock-workerd.mjs";
 const runtime = await startWorkerd({ wakeBudget: true });
 try {
   const midnight = Date.parse("2026-11-17T23:59:59.999Z");
+  // An MCP Events flood first (TIN-1083): its own counters, so Grok's day below stays whole.
+  assert.equal((await runtime.takeWakeSlots(0, 2_001, "events")).granted, 2_000, "Events POSTs have their own 2,000 a day");
+  assert.equal((await runtime.takeWakeSlots(0, 11, "verify", "connectors.api.openai.com")).granted, 10, "10 verifications a minute per host");
   assert.equal((await runtime.takeWakeSlots(midnight, 2_001)).granted, 2_000, "Pulse's exported WakeBudget grants exactly 2,000 slots");
   assert.equal((await runtime.takeWakeSlots(midnight, 1)).granted, 0, "another RPC to the same global budget stays capped");
   assert.equal((await runtime.takeWakeSlots(midnight + 1, 1)).granted, 0, "caller timestamps cannot reset Pulse's global wake budget");
-  console.log("Pulse WakeBudget in workerd: passed (3 checks)");
+  console.log("Pulse WakeBudget in workerd: passed (5 checks)");
 } finally {
   await runtime.stop();
 }

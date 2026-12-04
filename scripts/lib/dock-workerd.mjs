@@ -104,11 +104,12 @@ export async function startWorkerd({ pairing = false, site = false, v1 = false, 
     compatibilityDate: "2026-10-01",
     durableObjects: { WAKE_BUDGET: { className: "WakeBudget", scriptName: "apc-pulse", useSQLite: true } },
     script: `export default { async fetch(request, env) {
-      const { now, count } = await request.json();
+      const { now, count, scope, host } = await request.json();
       const budget = env.WAKE_BUDGET.get(env.WAKE_BUDGET.idFromName("global"));
       let granted = 0;
       // Deliberately pass an obsolete caller timestamp: the real class must ignore it and use its own clock.
-      for (let i = 0; i < count; i++) if (await budget.take(now)) granted++;
+      // With a scope, the MCP Events counters (TIN-1083): never Grok's.
+      for (let i = 0; i < count; i++) if (await (scope ? budget.take(scope, host) : budget.take(now))) granted++;
       return Response.json({ granted });
     } };`,
   });
@@ -116,9 +117,9 @@ export async function startWorkerd({ pairing = false, site = false, v1 = false, 
   const runtime = {
     send: (url, init) => mf.dispatchFetch(url, init),
     stop: () => mf.dispose(),
-    takeWakeSlots: async (now, count) => {
+    takeWakeSlots: async (now, count, scope, host) => {
       const probe = await mf.getWorker("wake-budget-probe");
-      return (await probe.fetch("https://probe.test", { method: "POST", body: JSON.stringify({ now, count }), signal: AbortSignal.timeout(20_000) })).json();
+      return (await probe.fetch("https://probe.test", { method: "POST", body: JSON.stringify({ now, count, scope, host }), signal: AbortSignal.timeout(20_000) })).json();
     },
   };
   try {
