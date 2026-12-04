@@ -251,6 +251,14 @@ app.post("/api/s/:sid/grants/:id/wake/test", async (c) => {
   const result = await rpc(c.env, c.var.sid, (s) => s.testWake(c.req.param("id")), 1);
   return c.json(result, result.ok ? 200 : 400);
 });
+/**
+ * The pin notice's Turn off (TIN-1084, experimental): the owner ends one MCP Events subscription of one of the
+ * sandbox's own Direct grants. The route names the subscription by its id only; nothing else is sent or logged.
+ */
+app.post("/api/s/:sid/grants/:id/events/:sub/off", async (c) => {
+  const result = await rpc(c.env, c.var.sid, (s) => s.turnOffEvents(c.req.param("id"), c.req.param("sub")), 1);
+  return c.json(result, result.ok ? 200 : 400);
+});
 app.post("/api/s/:sid/tour", async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as { action?: unknown };
   return c.json(await rpc(c.env, c.var.sid, (s) => s.tourAction(body.action)));

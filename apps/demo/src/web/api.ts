@@ -13,6 +13,19 @@ export interface PulseWake {
   sent_at: string | null;
 }
 
+/**
+ * The pin notice through MCP Events (TIN-1084, experimental): one subscription of a Direct agent as Pulse shows it, by
+ * its callback's host only (M14): never its URL, path or secret.
+ */
+export interface PinNoticeSubscription {
+  id: string;
+  host: string;
+  status: "active" | "suspended";
+  created_at: string;
+  last_at: string | null;
+  last_outcome: "delivered" | "dropped" | null;
+}
+
 export interface GrantState {
   id: string;
   secret: string;
@@ -31,6 +44,8 @@ export interface GrantState {
   /** Wake on pin (TIN-973): offered for a Grok bot agent connected directly, and its webhook while one is set. */
   wake_offer?: boolean;
   wake?: PulseWake | null;
+  /** The pin notice (TIN-1084): a Direct agent's live subscriptions; null or absent while it is off or for a dock agent. */
+  events?: PinNoticeSubscription[] | null;
 }
 
 export type TourStep = "off" | "connect" | "connected" | "point" | "pinned" | "read_once" | "read_twice";
@@ -96,6 +111,8 @@ export function createApi(sid: string) {
     wakeSet: (grantId: string, body: { url: string; key: string }) => post<{ ok: boolean; error?: string }>(`/grants/${grantId}/wake`, body),
     wakeClear: (grantId: string) => post<{ ok: boolean; error?: string }>(`/grants/${grantId}/wake/clear`, {}),
     wakeTest: (grantId: string) => post<{ ok: boolean; error?: string; status?: string }>(`/grants/${grantId}/wake/test`, {}),
+    /** The pin notice's Turn off (TIN-1084): one subscription of one Direct agent ends. */
+    eventsOff: (grantId: string, subscriptionId: string) => post<{ ok: boolean; error?: string }>(`/grants/${grantId}/events/${subscriptionId}/off`, {}),
     compat: () => call<CompatRow[]>(`${base}/compat.json`),
     eventsUrl: `${base}/events.jsonl`,
     connect(onMessage: (message: ServerMessage) => void): () => void {

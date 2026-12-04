@@ -5,6 +5,7 @@
  * the rest is the visitor's alone: a URL leads to exactly one sandbox.
  */
 import { DurableObject } from "cloudflare:workers";
+import { createHash } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { APC_LINK_TOOL, PAIRING_CODE_TTL_MS, waitOpenLimitMs, type ApcProfile, type FocusRow, type FocusTarget, type PresenceWaitEvent } from "@tineira/apc-protocol";
 import { APC_INSTRUCTIONS, ApcLinks, attachApcLink, confirmWithHub, ringHub, ringKey, requestConnect, CONSENT_REQUIRED, DockConsent, directGrantGate, dockGrantGate, pairWithHub, parseDockDrop, InflightCalls, MemoryWaitSlots, attachAttention, attachThen, attentionFor, envelopeBytes, initializeOf, isUnread, linkClient, newDirectGrant, parseProfiles, presenceEvent, revokedResponse, revokedToolResult, secretHash, sqlKv, thenBytes, toolError, toolResult, kvWakeStore, WakeEngine, wakeAppPlace, wakeHint, wakeResultHint, wakeToolDescription, wakeToolShape, withKey, WAKE_TOOL_ANNOTATIONS, WAKE_TOOL_NAME, WAKE_TOOL_TITLE, type ToolResult, type WakeHost } from "@tineira/apc-server";
@@ -20,6 +21,8 @@ import { tourStep, type TourStep } from "./tour.ts";
 import { productOf, sameProduct } from "../model/products.ts";
 import { sessionPoint } from "./sessions.ts";
 import type { WakeBudget } from "./wake-budget.ts";
+import { EventsEngine, EventsInflight, kvEventsStore, registerApcEvents, type EventsCallbackShape, type EventsHost, type EventsStore } from "@tineira/apc-server/events";
+import { extendsSandboxLife, pinNoticeShapes, rpcMethods, takeSandboxVerify } from "./pin-notice.ts";
 
 export const SANDBOX_TTL_MS = 6 * 60 * 60_000;
 /** The most Direct agents one sandbox holds, as in Signals (TIN-607). Dock-paired grants have their own cap in the hub. */
@@ -32,6 +35,10 @@ export const PULSE_WAKE = wakeAppPlace("Pulse");
 const WAKE_SANDBOX_SCOPE = "sandbox";
 /** A Direct grant's id (newDirectGrant): what the owner's wake routes take. */
 const GRANT_ID = /^g_[0-9a-f]{1,32}$/;
+/** An Events subscription's id (`sub_` + 16 hex, @tineira/apc-server/events): what the owner's Turn off takes. */
+const SUBSCRIPTION_ID = /^sub_[0-9a-f]{16}$/;
+/** A grant secret's SHA-256 hex, synchronously (the same value as `secretHash`): what the Events rows are bound to (M2). */
+const sha256Hex = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /** Whether the code runs under `vite dev`, where alarms are not set (touch()). */
 const dev = () => !!(import.meta as { env?: { DEV?: boolean } }).env?.DEV;
@@ -74,6 +81,13 @@ export interface Env {
    * dropped from a dock's hub (with APC_V2). Missing or empty: both.
    */
   APC_PROFILES?: string;
+  /**
+   * The pin notice through MCP Events (TIN-1084, experimental): on only when exactly "1" and EVENTS_CALLBACK_SHAPES
+   * holds at least one valid shape (pin-notice.ts). Off: no `events` capability, and `events/*` answers -32601.
+   */
+  EVENTS_PIN_NOTICE?: string;
+  /** The pinned callback URL shapes, in the format pin-notice.ts parseCallbackShapes documents. Empty: off. */
+  EVENTS_CALLBACK_SHAPES?: string;
 }
 
 function randomHex(bytes: number): string {
@@ -157,10 +171,20 @@ export class Sandbox extends DurableObject<Env> {
   private wake!: WakeEngine;
   /** Tool calls in flight per grant, waits included (memory only): a pin during one reaches the agent without a wake. */
   private readonly callsInFlight = new Map<string, number>();
+  /**
+   * The pin notice through MCP Events (TIN-1084, experimental): what memory holds of it (a subscribe being verified per
+   * grant, the POSTs in flight), one per object and shared by every Events store built here, so a purge aborts them.
+   */
+  private readonly eventsInflight = new EventsInflight();
+  /** The Events engine, built next to the wake engine; null while the pin notice is off (flag or shapes). */
+  private events: EventsEngine | null = null;
+  /** The pinned callback shapes (empty: the pin notice is off). Read once: the deploy's vars do not change. */
+  private readonly pinShapes: EventsCallbackShape[];
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql = ctx.storage.sql;
+    this.pinShapes = pinNoticeShapes(env);
     // The page's heartbeat is answered by the runtime without waking the object: it never reaches the log or the presence channel.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     ctx.blockConcurrencyWhile(async () => {
@@ -248,11 +272,19 @@ export class Sandbox extends DurableObject<Env> {
     this.consent = new DockConsent(sqlKv(this.sql));
     if (this.wake) this.wake.useStore(kvWakeStore(sqlKv(this.sql)));
     else this.wake = new WakeEngine(kvWakeStore(sqlKv(this.sql)), this.wakeHost(), { place: PULSE_WAKE, sharedScope: WAKE_SANDBOX_SCOPE });
+    // The pin notice (TIN-1084): its engine next to the wake engine, over the same apc_kv and this object's one
+    // EventsInflight. Off, no engine is made, and rows left from a time it was on go (the signing secrets with them).
+    if (this.events) this.events.useStore(this.eventsStore());
+    else if (this.pinShapes.length) this.events = new EventsEngine(this.eventsStore(), this.eventsHost(), { shapes: this.pinShapes, sharedScope: `events:${(this.ctx as { id?: { toString(): string } }).id?.toString() ?? "sandbox"}` });
+    else this.eventsStore().removeAll();
     // A deploy without the Direct profile takes agents only from a dock (TIN-402): a grant with no
     // dock link is a leftover from before (the old default agent), and goes with its pins (TIN-410).
     // Not when APC_PROFILES is wrong and nothing is offered: a typo must not delete the person's agents.
     if (this.env.APC_V2 === "1" && servedProfiles(this.env).length > 0 && !this.offers("direct")) {
-      for (const { id } of this.sql.exec<{ id: string }>("select id from grants where id not in (select grant_id from hub_links)").toArray()) this.wake.purge(id);
+      for (const { id } of this.sql.exec<{ id: string }>("select id from grants where id not in (select grant_id from hub_links)").toArray()) {
+        this.wake.purge(id);
+        this.purgeEvents(id);
+      }
       this.sql.exec("delete from agent_focus where grant_id in (select id from grants where id not in (select grant_id from hub_links))");
       this.sql.exec("delete from grants where id not in (select grant_id from hub_links)");
     }
@@ -274,9 +306,12 @@ export class Sandbox extends DurableObject<Env> {
   private isDirect(grantId: string): boolean {
     return this.linkGrants().some((g) => g.id === grantId && g.path === "direct");
   }
-  /** Wake on pin is offered for a Direct grant whose client declares Grok bot (a hint, never authentication). */
+  /**
+   * Wake on pin is offered for a Direct grant whose client declares Grok bot (a hint, never authentication), and only
+   * while the grant holds no Events subscription (M1, by state): then no webhook is set and no offer is made.
+   */
   private wakeOffered(grantId: string): boolean {
-    if (!this.isDirect(grantId)) return false;
+    if (!this.isDirect(grantId) || this.eventsHeld(grantId)) return false;
     const g = this.sql.exec<{ client_name: string | null; client_ua: string | null }>("select client_name, client_ua from grants where id = ?", grantId).toArray()[0];
     return !!g && productOf(g.client_name, g.client_ua)?.id === "grok-bot";
   }
@@ -299,6 +334,60 @@ export class Sandbox extends DurableObject<Env> {
       changed: () => this.broadcast({ type: "grants" }),
       later: (work) => (this.ctx as { waitUntil?: (promise: Promise<unknown>) => void }).waitUntil?.(work),
     };
+  }
+
+  // ---- the pin notice through MCP Events (TIN-1084, experimental) ----
+
+  /** The Events store over this sandbox's apc_kv and its one EventsInflight. Synchronous, like the wake store. */
+  private eventsStore(): EventsStore {
+    return kvEventsStore(sqlKv(this.sql), this.eventsInflight);
+  }
+  /** Whether the grant holds Events subscriptions (M1): then Wake on pin is neither set nor offered. */
+  private eventsHeld(grantId: string): boolean {
+    return this.events?.hasSubscriptions(grantId) ?? false;
+  }
+  /**
+   * A grant ended (revoke, an ended dock grant, the start-up cleanup): its subscriptions and schedule go and what is in
+   * flight for it is aborted, synchronously, next to `wake.purge`. With the pin notice off, rows left go the same way.
+   */
+  private purgeEvents(grantId: string): void {
+    if (this.events) this.events.purge(grantId);
+    else this.eventsStore().purge(grantId);
+  }
+  /** Synchronous sandbox checks for the Events engine, plus the global `events` slot in WakeBudget, apart from Grok's. */
+  private eventsHost(): EventsHost {
+    return {
+      // An open, unexpired sandbox, and this grant still here and Direct (M10).
+      alive: (id) => !!this.meta("owner") && Number(this.meta("expires_at") ?? 0) > Date.now() && this.isDirect(id),
+      // The grant still holds the secret the subscription was made with (M2). Pulse never rotates a secret, but a
+      // revoked grant whose id a later one took never matches.
+      holds: (id, hash) => {
+        const g = this.sql.exec<{ secret: string }>("select secret from grants where id = ?", id).toArray()[0];
+        return !!g && sha256Hex(g.secret) === hash;
+      },
+      live: (id, source) => source === id && this.isDirect(id),
+      covered: (id, _source, pendingAt) => {
+        const row = this.focusRow(id);
+        return !row || (!!row.seen_at && Date.parse(row.seen_at) > pendingAt);
+      },
+      deferred: (id) => (this.callsInFlight.get(id) ?? 0) > 0,
+      takeSlot: (scope) => this.env.WAKE_BUDGET.get(this.env.WAKE_BUDGET.idFromName("global")).take(scope),
+      arm: () => this.arm(),
+      changed: () => this.broadcast({ type: "grants" }),
+      later: (work) => (this.ctx as { waitUntil?: (promise: Promise<unknown>) => void }).waitUntil?.(work),
+    };
+  }
+  /**
+   * A verification's slot (design § 6): the sandbox's own limit first (3 a minute, 20 a day; Mythos P3-5), so one
+   * sandbox can't use up the global per-host limit, then the global `verify` scope in WakeBudget. Fails closed.
+   */
+  private async takeVerifySlot(host: string): Promise<boolean> {
+    if (!takeSandboxVerify(sqlKv(this.sql), Date.now())) return false;
+    try {
+      return (await this.env.WAKE_BUDGET.get(this.env.WAKE_BUDGET.idFromName("global")).take("verify", host)) === true;
+    } catch {
+      return false;
+    }
   }
 
   private meta(key: string): string | null {
@@ -396,7 +485,7 @@ export class Sandbox extends DurableObject<Env> {
   private async arm(): Promise<void> {
     if (dev() || !this.meta("owner")) return;
     const expiresAt = Number(this.meta("expires_at") ?? 0);
-    await this.ctx.storage.setAlarm(Math.min(expiresAt, this.wake.nextDue() ?? Infinity));
+    await this.ctx.storage.setAlarm(Math.min(expiresAt, this.wake.nextDue() ?? Infinity, this.events?.nextDue() ?? Infinity));
   }
 
   /** An initialized sandbox that has not expired. An expired one is deleted on the spot. */
@@ -463,8 +552,10 @@ export class Sandbox extends DurableObject<Env> {
     if (Number(this.meta("expires_at") ?? 0) <= Date.now()) return this.expire();
     try {
       this.wake.deliverDue();
+      // The pin notices due, and their one retry (TIN-1084), from the same alarm.
+      this.events?.deliverDue();
       // The sends it started finish within this alarm (10 s for the slot RPC and POST together), so their outcome is written.
-      await this.wake.idle();
+      await Promise.all([this.wake.idle(), this.events?.idle()]);
     } finally {
       await this.arm();
     }
@@ -476,6 +567,9 @@ export class Sandbox extends DurableObject<Env> {
     try {
       this.wake.stopAll(true);
       this.wake.resetMemory();
+      // The pin notice (TIN-1084): every subscription, schedule, verification and POST in flight goes, before any await.
+      this.eventsInflight.abortAll();
+      this.events?.stopAll(true);
       this.callsInFlight.clear();
       for (const ws of this.ctx.getWebSockets()) ws.close(1001, "sandbox expired");
       await this.ctx.storage.deleteAll();
@@ -527,7 +621,8 @@ export class Sandbox extends DurableObject<Env> {
       settings: { share_view: this.meta("share_view") !== "0", show_activity: this.meta("show_activity") !== "0" },
       // A dock grant's secret is its hub's alone (I4, APC 0.10): the page gets it only for a Direct agent, whose MCP URL it shows.
       // Wake on pin (TIN-973): offered for a Grok bot Direct grant; of a webhook, never the key, and of the URL only its end.
-      grants: this.grants().map((g) => ({ ...g, secret: dock.has(g.id) ? "" : g.secret, pin: this.focusRow(g.id), wake_offer: this.wakeOffered(g.id), wake: this.isDirect(g.id) ? this.wake.view(g.id) : null })),
+      // The pin notice (TIN-1084): a Direct grant's live subscriptions, each by its callback's host only (M14).
+      grants: this.grants().map((g) => ({ ...g, secret: dock.has(g.id) ? "" : g.secret, pin: this.focusRow(g.id), wake_offer: this.wakeOffered(g.id), wake: this.isDirect(g.id) ? this.wake.view(g.id) : null, events: this.events && this.isDirect(g.id) ? this.events.view(g.id) : null })),
       tour: this.tour(),
       // APC v2 (TIN-382): on Pulse's v2 deploy, which dock agents are which grants.
       v2: this.env.APC_V2 === "1",
@@ -616,7 +711,11 @@ export class Sandbox extends DurableObject<Env> {
     this.broadcast({ type: "pin", grant_id: grantId, pin });
     this.ringDock(grantId);
     // Wake on pin (TIN-973): a pin on a Direct grant is Pulse's to wake for, linked or not; a dock grant's is the dock's (the ring).
-    if (this.isDirect(grantId)) this.wake.demand(grantId, "pin", grantId);
+    // The pin notice (TIN-1084) the same way, for a grant with Events subscriptions: one kind per grant, so at most one acts.
+    if (this.isDirect(grantId)) {
+      this.wake.demand(grantId, "pin", grantId);
+      this.events?.demand(grantId, "pin", grantId);
+    }
     return { ok: true, pin };
   }
 
@@ -794,6 +893,7 @@ export class Sandbox extends DurableObject<Env> {
   private endDockGrant(grantId: string, why: string): void {
     this.links.forget(grantId);
     this.wake.purge(grantId);
+    this.purgeEvents(grantId);
     this.waitSlots.forget(grantId);
     this.sql.exec("delete from agent_focus where grant_id = ?", grantId);
     this.sql.exec("delete from hub_links where grant_id = ?", grantId);
@@ -835,6 +935,8 @@ export class Sandbox extends DurableObject<Env> {
     this.waitSlots.forget(id);
     // Its webhook, hint and decline go, and a POST in flight is cut (TIN-973): a later grant that takes the id starts clean.
     this.wake.purge(id);
+    // Its Events subscriptions too (TIN-1084), with a verification or POST in flight aborted.
+    this.purgeEvents(id);
     this.sql.exec("delete from agent_focus where grant_id = ?", id);
     this.sql.exec("delete from hub_links where grant_id = ?", id);
     this.sql.exec("delete from grants where id = ?", id);
@@ -1096,6 +1198,22 @@ export class Sandbox extends DurableObject<Env> {
     return this.wake.test(id);
   }
 
+  /**
+   * The pin notice's Turn off (TIN-1084, M10): the owner ends one subscription of one of this sandbox's Direct grants.
+   * Its row goes and a verification or POST in flight for it is aborted, synchronously.
+   */
+  async turnOffEvents(grantId: string, subscriptionId: string): Promise<{ ok: boolean; error?: string }> {
+    const id = this.wakeGrant(grantId);
+    if (!id) return { ok: false, error: "unknown_grant" };
+    if (typeof subscriptionId !== "string" || !SUBSCRIPTION_ID.test(subscriptionId)) return { ok: false, error: "unknown_subscription" };
+    const store = this.eventsStore();
+    if (!store.get(id, subscriptionId)) return { ok: false, error: "unknown_subscription" };
+    store.remove(id, subscriptionId);
+    this.log("events_off", id, {});
+    this.broadcast({ type: "grants" });
+    return { ok: true };
+  }
+
   /** The person unlinks an agent in the bar (apc_link, APC 0.4): the link goes, both grants stay. */
   async unlinkGrant(grantId: string): Promise<{ ok: boolean }> {
     const partner = this.links.unlink(grantId);
@@ -1198,7 +1316,9 @@ export class Sandbox extends DurableObject<Env> {
     // Revoked: 403 with the answer, whatever the method (checked before the method), so the holder can say so.
     if (!grant) return gone();
     // Agent traffic on a grant that is not live yet extends nothing (APC 0.10): the sandbox's life is not touched by it.
-    let extendsLife = true;
+    // And only a POST that carries a tools/call extends it (M9, D8, TIN-1084): initialize, tools/list, events/*,
+    // server/discover and notifications never do.
+    let extendsLife = extendsSandboxLife(rpcBody);
     // A dock grant answers by its state (APC 0.10, dockGrantGate): 404 in flight; in handoff only initialize, ping and
     // tools/list are served, and a tools/call gets the `pairing` error; live, everything. A gated answer is built here,
     // before the log, the links, presence and the transport, so it carries no attention, then, apc_link or app data.
@@ -1381,6 +1501,29 @@ export class Sandbox extends DurableObject<Env> {
     }
     // The manual, for the person to load on purpose (a slash command or a menu item in their client).
     registerApcPrompts(server, PULSE_GUIDE);
+    // The pin notice through MCP Events (TIN-1084, experimental), before connect: only while on (the flag and the shapes),
+    // and only for a Direct grant (M10): a dock grant, or Pulse with it off, lists no `events` and answers -32601.
+    // Whatever the client says it is (M1): a Grok webhook on the grant makes events/subscribe answer -32026 instead.
+    const methods = rpcMethods(rpcBody);
+    const subscribedBefore = this.events && methods.includes("events/subscribe") ? new Set(this.eventsStore().list(grant.id).map((s) => s.id)) : null;
+    if (this.events) {
+      registerApcEvents(server, {
+        principal: grant.id,
+        secretHash: hash,
+        // Still this grant, by its secret (a revoked grant whose id a later one took is not it).
+        holds: (h) => h === hash && this.holds(grant.secret),
+        isDirect: !link && this.isDirect(grant.id),
+        // By state, never by client name (M1): a Grok webhook row exists.
+        hasWebhook: () => this.wake.isOn(grant.id),
+        store: this.eventsStore(),
+        now: () => Date.now(),
+        expiresAt: () => Number(this.meta("expires_at") ?? 0),
+        shapes: this.pinShapes,
+        takeSlot: ({ host }) => this.takeVerifySlot(host),
+        appName: "Pulse",
+        signal: requestSignal,
+      });
+    }
 
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     await server.connect(transport);
@@ -1388,7 +1531,23 @@ export class Sandbox extends DurableObject<Env> {
     const headers = new Headers(request.headers);
     headers.set("accept", "application/json, text/event-stream");
     try {
-      return await transport.handleRequest(new Request(request, { headers }));
+      const response = await transport.handleRequest(new Request(request, { headers }));
+      // The owner's list (M10): a subscription that is new logs its callback's host, never its URL or secret; any
+      // events/* request may have changed the list the page shows.
+      if (subscribedBefore) {
+        for (const s of this.eventsStore().list(grant.id)) {
+          if (subscribedBefore.has(s.id)) continue;
+          let host: string | null = null;
+          try {
+            host = new URL(s.url).hostname;
+          } catch {
+            // never stored unparsed
+          }
+          this.log("events_subscribed", grant.id, { host });
+        }
+      }
+      if (this.events && methods.some((m) => m.startsWith("events/"))) this.broadcast({ type: "grants" });
+      return response;
     } finally {
       inflight.done();
     }

@@ -15,8 +15,8 @@ export interface BuiltChunk {
   code: string;
 }
 
-/** The paths of the actions the hero must never reach. */
-export const EMBED_FORBIDDEN = ["/revoke", "/reset", "/hub/pair", "/connect/dock", "/wake", "/settings"] as const;
+/** The paths of the actions the hero must never reach. `/events/`: the pin notice's Turn off (TIN-1084). */
+export const EMBED_FORBIDDEN = ["/revoke", "/reset", "/hub/pair", "/connect/dock", "/wake", "/settings", "/events/"] as const;
 
 /** The name of the hero's entry in vite.config.ts (`rollupOptions.input`). */
 export const EMBED_ENTRY = "embedHero";
