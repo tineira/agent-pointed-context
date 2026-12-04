@@ -20,8 +20,8 @@
   // The pin notice through MCP Events (TIN-1084, experimental; src/worker/pin-notice.ts): on only with
   // EVENTS_PIN_NOTICE "1" and at least one valid shape in EVENTS_CALLBACK_SHAPES. A shape is
   // `https://<exact host><path prefix>{hex32}`, several separated by commas or spaces; one malformed entry turns it off.
-  // Off here (M13): no `events` capability, and events/* answers -32601.
-  "vars": { "APC_V2": "1", "HUB_ORIGINS": "https://apc.tineira.com", "PUBLIC_ORIGIN": "https://pulse.apc.tineira.com", "EMBED_PARENT_ORIGIN": "https://apc.tineira.com", "APC_PROFILES": "direct,dock", "EVENTS_PIN_NOTICE": "0", "EVENTS_CALLBACK_SHAPES": "" },
+  // On here for ChatGPT's callbacks (the shape TIN-1084's spike saw); "0" or "" turns it off: no `events`, events/* -32601.
+  "vars": { "APC_V2": "1", "HUB_ORIGINS": "https://apc.tineira.com", "PUBLIC_ORIGIN": "https://pulse.apc.tineira.com", "EMBED_PARENT_ORIGIN": "https://apc.tineira.com", "APC_PROFILES": "direct,dock", "EVENTS_PIN_NOTICE": "1", "EVENTS_CALLBACK_SHAPES": "https://connectors.api.openai.com/webhook/mcp-events/{hex32}" },
   "durable_objects": {
     "bindings": [{ "name": "SANDBOX", "class_name": "Sandbox" }, { "name": "WAKE_BUDGET", "class_name": "WakeBudget" }]
   },
