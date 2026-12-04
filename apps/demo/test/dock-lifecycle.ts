@@ -703,9 +703,12 @@ export function dockLifecycleTests(app: DockAppUnderTest): void {
     assert.equal((await i.rpc(g.mcpUrl, { jsonrpc: "2.0", id: 4, method: "tools/list" })).status, 200);
     assert.equal((await i.call(g.mcpUrl, app.probe.tool, app.probe.args)).status, 200, "the pairing error");
     assert.deepEqual(life(), before, "agent traffic in handoff moved the expiry");
-    // The hub's initialize makes it live, and a live grant's traffic keeps the app as before.
+    // The hub's initialize makes it live, and a live grant's tool call keeps the app as before. (Pulse extends its life
+    // only on a tools/call, TIN-1084 M9; an app may also extend it on the committing initialize.)
     assert.equal((await i.initialize(g.mcpUrl)).status, 200);
-    assert.ok(Number(life().expires) > Number(before.expires), "a committed initialize extends it");
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    assert.equal((await i.call(g.mcpUrl, app.probe.tool, app.probe.args)).status, 200);
+    assert.ok(Number(life().expires) > Number(before.expires), "a live grant's tools/call extends it");
   });
 
   test(name("an MCP body over 1 MiB is refused with HTTP 413 before it is parsed, the same for a live grant and for a URL nobody holds"), async (t) => {

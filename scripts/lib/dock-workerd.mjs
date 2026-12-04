@@ -4,7 +4,13 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 /** Mount just the built Workers and fixtures a workerd check needs. */
-export async function startWorkerd({ pairing = false, site = false, v1 = false, wakeBudget = false } = {}) {
+/**
+ * `pinNotice` (TIN-1084): Pulse with the pin notice on in this test's config only (its shipped wrangler.json keeps it
+ * off): `EVENTS_PIN_NOTICE` "1" and a shape naming the fixture receiver, https://receiver.test/hook/{hex32}. Pulse's
+ * outbound fetch reaches the receiver through the `internet` router (outboundService), never the network, so the
+ * `https://` callback needs no certificate. `pinNotice.whsec` is the subscriber's secret the receiver checks.
+ */
+export async function startWorkerd({ pairing = false, site = false, v1 = false, wakeBudget = false, pinNotice = null } = {}) {
   const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
   const siteRoutes = site ? JSON.parse(readFileSync(join(root, "apps/site/wrangler.jsonc"), "utf8")).routes : [];
   const sitePrefixes = siteRoutes.map(({ pattern }) => {
@@ -45,7 +51,32 @@ export async function startWorkerd({ pairing = false, site = false, v1 = false, 
   // V1 (frozen) only to read its responses back (TIN-1038): nothing else here depends on it. It runs under Pulse's
   // wrangler and Miniflare (above), so a wrangler bump in apps/demo can turn scripts/v1-routes.mjs red.
   if (v1) mount("V1", builtWorker("apc-demo", "apps/v1/dist/apc_demo/wrangler.json"));
-  if (pairing || wakeBudget) mount("PULSE", builtWorker("apc-pulse", "apps/demo/dist/apc_pulse/wrangler.json"));
+  if (pairing || wakeBudget || pinNotice) {
+    const pulse = builtWorker("apc-pulse", "apps/demo/dist/apc_pulse/wrangler.json");
+    if (pinNotice) pulse.bindings = { ...pulse.bindings, EVENTS_PIN_NOTICE: "1", EVENTS_CALLBACK_SHAPES: "https://receiver.test/hook/{hex32}" };
+    mount("PULSE", pulse);
+  }
+  if (pinNotice) {
+    const { build } = fromWrangler("esbuild");
+    // The reference library is the server package's own dev dependency (its Events tests use it).
+    const standardwebhooks = createRequire(join(root, "packages/server/package.json")).resolve("standardwebhooks");
+    const { outputFiles: [bundle] } = await build({
+      entryPoints: [join(root, "apps/demo/test/workerd/events-receiver.mjs")],
+      bundle: true,
+      write: false,
+      format: "esm",
+      // The browser builds of its dependencies: Web Crypto, no `require("crypto")`.
+      platform: "browser",
+      alias: { standardwebhooks },
+    });
+    mount("RECEIVER", {
+      name: "events-receiver",
+      modules: true,
+      compatibilityDate: "2026-10-01",
+      script: bundle.text,
+      bindings: { WHSEC: pinNotice.whsec },
+    });
+  }
   if (pairing) {
     mount("SIGNALS", builtWorker("apc-signals", "apps/signals/dist/apc_signals/wrangler.json"));
     const { build } = fromWrangler("esbuild");
@@ -92,6 +123,7 @@ export async function startWorkerd({ pairing = false, site = false, v1 = false, 
         }
         if (hostname === "pulse.apc.tineira.com" && env.PULSE) return env.PULSE.fetch(request);
         if (hostname === "signals.apc.tineira.com" && env.SIGNALS) return env.SIGNALS.fetch(request);
+        if (hostname === "receiver.test" && env.RECEIVER) return env.RECEIVER.fetch(request);
         return new Response("no network in this test: " + hostname, { status: 502 });
       },
     };`,

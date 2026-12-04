@@ -11,6 +11,7 @@ import { ActiveCustomersChart, CustomerBridge } from "./charts.tsx";
 import { DockHint } from "./dock-only.tsx";
 import { StartOver } from "./start-over.tsx";
 import { WakeOnPinList } from "./wake-on-pin.tsx";
+import { PinNoticeList } from "./pin-notice.tsx";
 import { customerFocus, figureFocus } from "./focus.ts";
 
 export interface Filters {
@@ -308,6 +309,8 @@ export function Agents(props: { api: Api; sid: string; state: SandboxState; init
       )}
       {/* Wake on pin (TIN-973): a card per Grok bot agent connected directly, below the list (its element stays as it is). The dock sentence in it shows only when a dock agent is linked (TIN-1098). */}
       {(!state.v2 || state.profiles?.includes("direct")) && <WakeOnPinList api={api} grants={state.grants.filter((g) => !hubLinked.has(g.id))} names={names} dockLinked={(state.hub_links ?? []).length > 0} onChanged={props.onChanged} />}
+      {/* The pin notice through MCP Events (TIN-1084, experimental): a card per Direct agent that an agent's client subscribed for pins, with Turn off. Nothing while none has. */}
+      {(!state.v2 || state.profiles?.includes("direct")) && <PinNoticeList api={api} grants={state.grants.filter((g) => !hubLinked.has(g.id))} names={names} onChanged={props.onChanged} />}
       {/* On the v2 deploy without Direct, the dock manages the agents (TIN-410): this screen is Pulse's settings only. */}
       {!state.v2 && (
       <section className="card">
