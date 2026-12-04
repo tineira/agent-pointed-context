@@ -9,10 +9,11 @@ import { test, type TestContext } from "node:test";
 import { Webhook } from "standardwebhooks";
 import {
   EVENTS_DAY_MAX, EVENTS_DEFER_MAX_MS, EVENTS_GAP_MS, EVENTS_RETRY_MS, EVENTS_SETTLE_MS, EVENTS_SUSPEND_AFTER,
-  EVENTS_VERIFIED_MS, EventsEngine, EventsInflight, eventsOutcome, kvEventsStore, kvWakeStore, liveEventSubscriptions, PIN_EVENT, sqlKv,
+  EVENTS_VERIFIED_MS, EventsEngine, EventsInflight, eventsOutcome, kvEventsStore, liveEventSubscriptions, PIN_EVENT,
   type EventsEngineOptions,
   type EventsHost, type EventsRow, type PinEventKind,
-} from "../src/index.ts";
+} from "../src/events-entry.ts";
+import { kvWakeStore, sqlKv } from "../src/index.ts";
 
 const HOST = "connectors.api.openai.com";
 const PREFIX = "/webhook/mcp-events/";

@@ -8,8 +8,9 @@ import { Webhook } from "standardwebhooks";
 import {
   abortApcEventSubscribes, checkCallback, deliveryRequest, EVENTS_CALLBACK_ERROR, EVENTS_MAX_SUBS, EVENTS_MIN_TTL_MS,
   EVENTS_VERIFIED_MS, EVENTS_VERIFY_DEADLINE_MS, EventsInflight, isRedirect, kvEventsStore, newPinEventId, PIN_EVENT, pinEventData,
-  registerApcEvents, secretHash, signWebhookSync, sqlKv, verifyCallback, type ApcEventsOptions,
-} from "../src/index.ts";
+  registerApcEvents, signWebhookSync, verifyCallback, type ApcEventsOptions,
+} from "../src/events-entry.ts";
+import { secretHash, sqlKv } from "../src/index.ts";
 
 const host = "connectors.api.openai.com";
 const prefix = "/webhook/mcp-events/";

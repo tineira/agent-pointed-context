@@ -156,3 +156,13 @@ test("the apc-publish-* folder is removed after a normal end, a failure and (off
   }
   assert.equal(PUBLISH_TEMP_PREFIX, "apc-publish-");
 });
+
+test("every entry of exports is published, and the server's Events subpath is one of them (TIN-1085)", () => {
+  const good = JSON.parse(readFileSync(repo("packages/server/package.json"), "utf8"));
+  assert.equal(good.exports["./events"], "./src/events-entry.ts");
+  assert.equal(good.publishConfig.exports["./events"].import, "./dist/events-entry.js");
+  assert.ok(distTargets(good).includes("./dist/events-entry.js"), "--dist checks the subpath's file");
+  const { "./events": _e, ...rootOnly } = good.publishConfig.exports;
+  assert.match(checkManifest({ ...good, publishConfig: { ...good.publishConfig, exports: rootOnly } }).join(), /exports has \.\/events but publishConfig\.exports does not/);
+  assert.match(checkManifest({ ...good, publishConfig: { ...good.publishConfig, exports: { ...good.publishConfig.exports, "./events": { types: "./dist/events-entry.d.ts" } } } }).join(), /exports\["\.\/events"\] has no import entry/);
+});

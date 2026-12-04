@@ -8,7 +8,7 @@
   "repository": { "type": "git", "url": "https://github.com/tineira/agent-pointed-context", "directory": "packages/server" },
   "license": "MIT",
   "type": "module",
-  "exports": { ".": "./src/index.ts" },
+  "exports": { ".": "./src/index.ts", "./events": "./src/events-entry.ts" },
   "files": ["dist", "README.md", "LICENSE"],
   "sideEffects": false,
   "engines": { "node": ">=20" },
@@ -17,7 +17,10 @@
   },
   "publishConfig": {
     "access": "public",
-    "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
+    "exports": {
+      ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+      "./events": { "types": "./dist/events-entry.d.ts", "import": "./dist/events-entry.js" }
+    },
     "types": "./dist/index.d.ts"
   },
   "dependencies": {

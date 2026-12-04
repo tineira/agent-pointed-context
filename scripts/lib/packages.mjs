@@ -97,6 +97,11 @@ export function checkManifest(manifest) {
   // `--tag next` the workflow and scripts/publish-local.mjs pass. A tag here would only look like a guarantee.
   if ("tag" in pc) problems.push(`${name}: publishConfig.tag is ignored by pnpm and npm publish; leave it out (the tag is the explicit --tag ${DIST_TAG})`);
   if (!pc.exports || typeof pc.exports !== "object") problems.push(`${name}: no publishConfig.exports`);
+  // Every entry of `exports` (the workspace's, pointing at src/) is published too, `.` and subpaths alike (`./events`).
+  for (const key of Object.keys(manifest.exports ?? {})) if (!pc.exports?.[key]) problems.push(`${name}: exports has ${key} but publishConfig.exports does not`);
+  for (const key of Object.keys(pc.exports ?? {})) {
+    for (const cond of ["types", "import"]) if (typeof pc.exports[key]?.[cond] !== "string") problems.push(`${name}: publishConfig.exports["${key}"] has no ${cond} entry`);
+  }
   for (const target of distTargets(manifest)) if (!target.startsWith("./dist/")) problems.push(`${name}: ${target} is not in dist/`);
   for (const f of ["dist", "README.md", "LICENSE"]) if (!manifest.files?.includes(f)) problems.push(`${name}: files leaves out ${f}`);
   if (manifest.repository?.url !== REPOSITORY_URL) problems.push(`${name}: repository.url is ${manifest.repository?.url}, not exactly ${REPOSITORY_URL} (trusted publishing compares it)`);
