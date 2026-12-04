@@ -72,4 +72,8 @@ For an app on the Dock profile, the helpers that carry pairing and grant securit
 
 Then check it with [`@tineira/apc-conformance`](https://www.npmjs.com/package/@tineira/apc-conformance): `npx @tineira/apc-conformance https://your.app`.
 
+## MCP Events (experimental)
+
+`registerApcEvents` adds `apc.pin` to a Direct grant's MCP server. Register before connecting the web-standard transport and only when the host enables Events and supplies pinned callback shapes. Keep one `EventsStore` per Durable Object across requests. The host checks the authenticating grant, passes the HTTP request's signal, and reserves verification slots. On grant end or secret rotation, purge its rows synchronously. On sandbox expiry, abort outstanding subscriptions with `abortApcEventSubscribes` before clearing storage. Cloudflare Workers use `nodejs_compat` for synchronous signing and `enable_request_signal` when required by their compatibility date.
+
 Source, the worked examples (Pulse and Signals) and the changelog: https://github.com/tineira/agent-pointed-context. MIT.
