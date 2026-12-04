@@ -13,7 +13,7 @@
  * 425 or 5xx gets one retry at +10 s with the same `eventId` (M6); a new pin replaces a waiting retry.
  */
 import {
-  callbackKnown, checkCallback, deliveryRequest, eventsScheduleDue, eventsSubscriptionSummary, EVENTS_VERIFIED_MS, isRedirect,
+  callbackKnown, checkCallback, deliveryRequest, eventsCallbackPolicy, eventsScheduleDue, eventsSubscriptionSummary, EVENTS_VERIFIED_MS, isRedirect,
   newPinEventId, pinEventData,
   type EventsCallbackShape, type EventsOpenCallbacks, type EventsQueued, type EventsRow, type EventsStore, type EventsSubscription,
   type EventsSubscriptionSummary, type EventsWakeRow, type PinEventKind,
@@ -110,15 +110,15 @@ export class EventsEngine {
   private readonly grantEpochs = new Map<string, number>();
 
   constructor(store: EventsStore, host: EventsHost, options: EventsEngineOptions) {
-    if (options.shapes.length === 0 && !options.openCallbacks) throw new Error("MCP Events requires pinned callback shapes or open callbacks");
-    if (options.openCallbacks && !Array.isArray(options.openCallbacks.refuse)) throw new Error("Open callbacks need the hostnames to refuse");
     if (typeof options.sharedScope !== "string" || !/^events:./.test(options.sharedScope)) {
       throw new Error("EventsEngine needs a shared budget scope that starts with events:");
     }
     this.store = store;
     this.host = host;
-    this.shapes = options.shapes;
-    this.open = options.openCallbacks;
+    // Checked and copied once (review of TIN-1369), as registerApcEvents does.
+    const policy = eventsCallbackPolicy(options.shapes, options.openCallbacks);
+    this.shapes = policy.shapes;
+    this.open = policy.open;
     this.sharedScope = options.sharedScope;
   }
 

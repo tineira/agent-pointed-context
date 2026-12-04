@@ -162,8 +162,8 @@ test("SDK 1.32.1 advertises and serves all three events methods over web-standar
 test("empty shapes throw and only a Direct grant advertises or routes Events", async (t) => {
   const f = fixture(t);
   assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [] }), /requires pinned callback/);
-  assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [], openCallbacks: {} as never }), /refuse/);
-  assert.doesNotThrow(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [], openCallbacks: { refuse: [] } }));
+  assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [], openCallbacks: { egress: "public-only" } as never }), /refuse/);
+  assert.doesNotThrow(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [], openCallbacks: { egress: "public-only", refuse: [] } }));
   const dock = { isDirect: false };
   const init = { protocolVersion, capabilities: {}, clientInfo: { name: "openai-mcp", version: "1" } };
   assert.deepEqual((await f.call("initialize", init, dock)).result,
@@ -598,7 +598,7 @@ test("registerApcEvents requires the HTTP request's signal", (t) => {
 });
 
 test("open callbacks (TIN-1369): any public HTTPS host passes, never a local, reserved or refused one, nor a shape's host off its shape", () => {
-  const open = { refuse: ["apc.tineira.com", "Pulse.APC.tineira.com"] };
+  const open = { egress: "public-only" as const, refuse: ["apc.tineira.com", "Pulse.APC.tineira.com"] };
   const path = "/mcp/events/abc";
   for (const value of ["https://hooks.client.example.org/mcp/events/abc", "https://a.b.co/x", "https://café.example.com/hook",
     `https://${host}${prefix}${"a".repeat(32)}`, "https://xn--fiqs8s.xn--fiqz9s/hook"]) {
@@ -611,16 +611,24 @@ test("open callbacks (TIN-1369): any public HTTPS host passes, never a local, re
     `https://${host}/other${path}`, `https://${host}${prefix}short`, `http://hooks.client.example.org${path}`,
     `https://hooks.client.example.org:8443${path}`, `https://u@hooks.client.example.org${path}`, `https://hooks.client.example.org${path}?a=1`,
     `https://hooks.client.example.org${path}#x`, `https://hooks.client.example.org.${path}`, `https://127.0.0.1${path}`, `https://[::1]${path}`,
-    `https://${"a".repeat(64)}.example.org${path}`,
+    `https://${"a".repeat(64)}.example.org${path}`, `https://x.alt${path}`, `https://kubernetes.default.svc${path}`, `https://db.cluster${path}`,
+    `https://x.localdomain${path}`,
   ]) assert.equal(checkCallback(value, shapes, open), null, value);
+  // Without egress: "public-only", or with a refused entry that is not a plain hostname, no open callback passes.
+  for (const bad of [{ refuse: [] }, { egress: "any", refuse: [] }, { egress: "public-only", refuse: ["apc.tineira.com."] }, { egress: "public-only", refuse: [""] }]) {
+    assert.equal(checkCallback("https://hooks.client.example.org/a", shapes, bad as never), null, JSON.stringify(bad));
+  }
   // Without open callbacks, nothing outside the shapes passes.
   assert.equal(checkCallback("https://hooks.client.example.org/mcp/events/abc", shapes), null);
   assert.equal(callbackKnown(new URL(callback()), shapes), true);
   assert.equal(callbackKnown(new URL("https://hooks.client.example.org/a"), shapes), false);
+  for (const variant of [`${callback()}?x=1`, `${callback()}#x`, callback().replace("https://", "https://u@"), callback().replace("https:", "http:")]) {
+    assert.equal(callbackKnown(variant, shapes), false, variant);
+  }
 });
 
 test("open callbacks: an open subscribe asks for an open slot, is verified and stored; refused hosts never reach fetch", async (t) => {
-  const open = { refuse: ["apc.tineira.com"] };
+  const open = { egress: "public-only" as const, refuse: ["apc.tineira.com"] };
   const slots: unknown[] = [];
   const f = fixture(t, { shapes: [], openCallbacks: open, takeSlot: (scope) => (slots.push(scope), true) });
   const urls: string[] = [];
@@ -643,8 +651,44 @@ test("open callbacks: verifyCallback rechecks the open host before fetch", async
   const signal = new AbortController().signal;
   const now = Math.floor(Date.now() / 1000);
   assert.equal(await verifyCallback("https://hooks.client.example.org/a", shapes, signingBytes(), "sub_x", now, signal), "challenge_failed");
-  assert.equal(await verifyCallback("https://apc.tineira.com/a", shapes, signingBytes(), "sub_x", now, signal, { refuse: ["apc.tineira.com"] }), "challenge_failed");
+  assert.equal(await verifyCallback("https://apc.tineira.com/a", shapes, signingBytes(), "sub_x", now, signal, { egress: "public-only", refuse: ["apc.tineira.com"] }), "challenge_failed");
   assert.equal(fetcher.mock.callCount(), 0);
-  assert.equal(await verifyCallback("https://hooks.client.example.org/a", shapes, signingBytes(), "sub_x", now, signal, { refuse: [] }), null);
+  assert.equal(await verifyCallback("https://hooks.client.example.org/a", shapes, signingBytes(), "sub_x", now, signal, { egress: "public-only", refuse: [] }), null);
   assert.equal(fetcher.mock.callCount(), 1);
+});
+
+test("open callbacks: the configuration is checked once and frozen; a bad one throws at registration", (t) => {
+  const f = fixture(t);
+  const make = (more: Partial<ApcEventsOptions>) => () => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, ...more });
+  const ok = { egress: "public-only" as const, refuse: ["apc.tineira.com"] };
+  assert.throws(make({ openCallbacks: { refuse: [] } as never }), /egress/);
+  for (const entry of ["apc.tineira.com.", "https://apc.tineira.com", " apc.tineira.com", "*.apc.tineira.com", "", "apc.tineira.com:443", "localhost", 7]) {
+    assert.throws(make({ openCallbacks: { egress: "public-only", refuse: [entry as string] } }), /plain hostname/, String(entry));
+  }
+  assert.doesNotThrow(make({ openCallbacks: { egress: "public-only", refuse: ["APC.Tineira.com", "café.example.org"] } }));
+  assert.throws(make({ openCallbacks: ok, shapes: [{ ...shapes[0]!, hostname: "Connectors.api.openai.com" }] }), /lowercase/);
+  assert.throws(make({ openCallbacks: { egress: "public-only", refuse: ["openai.com"] } }), /is refused/);
+  // Pinned-only hosts keep their shapes as given.
+  assert.doesNotThrow(make({ shapes: [{ ...shapes[0]!, hostname: "Connectors.api.openai.com" }] }));
+});
+
+test("open callbacks: an open callback's failed verification gives one reason; a pinned one keeps the detail", async (t) => {
+  const f = fixture(t, { openCallbacks: { egress: "public-only", refuse: [] } });
+  mockFetch(t, async () => new Response("nope", { status: 500 }));
+  assertError(await f.call("events/subscribe", params("https://hooks.client.example.org/a")), EVENTS_CALLBACK_ERROR, { reason: "challenge_failed" });
+  assertError(await f.call("events/subscribe", params()), EVENTS_CALLBACK_ERROR, { reason: "http_error" });
+});
+
+test("open callbacks: after they are turned off, an open row still unsubscribes and no longer holds a place", async (t) => {
+  const open = { egress: "public-only" as const, refuse: [] };
+  const f = fixture(t, { openCallbacks: open });
+  mockFetch(t, async (_url, init) => echo(init));
+  const targets = [1, 2, 3].map((n) => `https://hooks.client.example.org/${n}`);
+  for (const target of targets) subscribed(await f.call("events/subscribe", params(target)));
+  assertError(await f.call("events/subscribe", params()), -32025, { limit: "subscriptions", max: EVENTS_MAX_SUBS });
+  // Rolled back to the shapes only: the first open row unsubscribes, the rest stop counting.
+  const closed = { openCallbacks: undefined };
+  assert.deepEqual((await f.call("events/unsubscribe", { name: PIN_EVENT, arguments: {}, delivery: { url: targets[0] } }, closed)).result, {});
+  subscribed(await f.call("events/subscribe", params(), closed));
+  assert.deepEqual(f.store.list(principal).map((row) => row.url), [callback()]);
 });

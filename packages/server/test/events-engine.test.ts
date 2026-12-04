@@ -695,7 +695,7 @@ test("the exported live-row helper never returns the signing bytes or the URL", 
 });
 
 test("open callbacks (TIN-1369): a shape's POST asks for a known slot, any other public callback for an open one", async (t) => {
-  const s = setup(t, { openCallbacks: { refuse: ["apc.tineira.com"] } });
+  const s = setup(t, { openCallbacks: { egress: "public-only", refuse: ["apc.tineira.com"] } });
   const known = s.subscribe(1);
   const open = s.subscribe(2, { url: "https://hooks.client.example.org/mcp/events/2" });
   s.pin();
@@ -715,7 +715,7 @@ test("open callbacks: without them a stored open URL gets no slot and no POST", 
 });
 
 test("open callbacks: a refused host, or a shape's host off its shape, gets no slot and no POST", async (t) => {
-  const o = setup(t, { openCallbacks: { refuse: ["apc.tineira.com"] } });
+  const o = setup(t, { openCallbacks: { egress: "public-only", refuse: ["apc.tineira.com"] } });
   o.subscribe(3, { url: "https://dock.apc.tineira.com/hook" });
   o.subscribe(4, { url: `https://${HOST}/other/path` });
   o.pin();
@@ -727,6 +727,18 @@ test("open callbacks: a refused host, or a shape's host off its shape, gets no s
 test("open callbacks: the engine starts with no shapes only when they are on, and needs the refuse list", (t) => {
   const s = setup(t);
   assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox" }), /shapes or open callbacks/);
-  assert.doesNotThrow(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: { refuse: [] } }));
-  assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: {} as EventsOpenCallbacks }), /refuse/);
+  assert.doesNotThrow(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: { egress: "public-only", refuse: [] } }));
+  assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: { egress: "public-only" } as EventsOpenCallbacks }), /refuse/);
+  assert.throws(() => new EventsEngine(s.store, {} as EventsHost, { shapes: [], sharedScope: "events:sandbox", openCallbacks: { refuse: [] } as unknown as EventsOpenCallbacks }), /egress/);
+});
+
+test("open callbacks: the engine keeps its own copy of the configuration", async (t) => {
+  const mutable = [...shapes];
+  const s = setup(t, { shapes: mutable });
+  const id = s.subscribe(1);
+  mutable.length = 0;
+  s.pin();
+  await s.advance(EVENTS_SETTLE_MS);
+  assert.deepEqual(s.received.map((r) => r.sub), [id]);
+  assert.deepEqual(s.knowns, [true]);
 });
