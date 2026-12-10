@@ -115,7 +115,7 @@ export function SiteFooter() {
           <a href="https://github.com/tineira" target="_blank" rel="me noopener noreferrer" aria-label="Tomas Neira on GitHub" className={PROFILE_LINK}>
             <GitHubIcon />
           </a>
-          <a href="https://x.com/tomneira" target="_blank" rel="me noopener noreferrer" aria-label="Tomas Neira on X" className={PROFILE_LINK}>
+          <a href="https://x.com/tineira" target="_blank" rel="me noopener noreferrer" aria-label="Tomas Neira on X" className={PROFILE_LINK}>
             <XIcon />
           </a>
         </span>
