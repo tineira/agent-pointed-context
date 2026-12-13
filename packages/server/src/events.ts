@@ -57,8 +57,101 @@ export interface EventsCallbackShape {
   pathSuffix: RegExp;
 }
 
-/** Use the returned URL for both the subscription key and the POST. The shapes are host configuration. */
-export function checkCallback(raw: unknown, shapes: readonly EventsCallbackShape[]): URL | null {
+/**
+ * Open callbacks (TIN-1369): besides its pinned shapes, the host accepts any HTTPS callback on a public-looking DNS name,
+ * so a new client that implements MCP Events needs no configuration. A callback outside the shapes is `known: false`,
+ * and the host budgets it apart.
+ *
+ * The check is on the name only: it never resolves it, so a public name may still point at a private address
+ * (`127.0.0.1.nip.io`, an internal service under a company's own domain). `egress: "public-only"` is the host's
+ * statement that its outbound `fetch` cannot reach private or internal addresses whatever a name resolves to, as on
+ * Cloudflare Workers; a host on Node with private-network reach must put such a policy in front of `fetch` first, or
+ * leave open callbacks off.
+ *
+ * `refuse` lists hostnames the host must never call through an open callback, such as its own names and its other
+ * services; each also refuses its subdomains. Each entry must be a plain hostname (`apc.tineira.com`: no scheme, port,
+ * wildcard or final dot); case and Unicode are normalized as the URL parser does. The host also guards its own
+ * endpoints at ingress: `refuse` only matches names.
+ */
+export interface EventsOpenCallbacks {
+  egress: "public-only";
+  refuse: readonly string[];
+}
+
+/**
+ * Top-level labels of names that are local, reserved or not on the public internet (RFC 6761, RFC 6762, RFC 7686,
+ * RFC 8375, RFC 9476), and common private ones (Kubernetes' `svc` and `cluster`, `localdomain`).
+ */
+const PRIVATE_TLDS = new Set([
+  "localhost", "local", "localdomain", "internal", "test", "example", "invalid", "arpa", "onion", "alt", "lan", "home",
+  "corp", "intranet", "private", "svc", "cluster",
+]);
+const LABEL = /^(?!-)[a-z0-9-]{1,63}(?<!-)$/;
+
+/** Letters, digits and hyphens in labels of 1 to 63, at most 253 in all, two labels or more. */
+function dnsName(hostname: string): boolean {
+  const labels = hostname.split(".");
+  return hostname.length <= 253 && labels.length >= 2 && labels.every((label) => LABEL.test(label));
+}
+
+/** A public-looking DNS name: an alphabetic or IDNA top level that is not local or reserved, and not refused. */
+function openHost(hostname: string, refuse: readonly string[]): boolean {
+  if (!dnsName(hostname)) return false;
+  const top = hostname.slice(hostname.lastIndexOf(".") + 1);
+  if (!/^(?:[a-z]{2,63}|xn--[a-z0-9-]{1,59})$/.test(top) || PRIVATE_TLDS.has(top)) return false;
+  return !refuse.some((own) => hostname === own || hostname.endsWith(`.${own}`));
+}
+
+/** A configured hostname as the URL parser writes it, or null when it is anything but a plain DNS name. */
+function canonicalHost(raw: unknown): string | null {
+  if (typeof raw !== "string" || !/^[^\s/\\:@?#*%[\]]+$/.test(raw) || raw.endsWith(".")) return null;
+  try {
+    const hostname = new URL(`https://${raw}/`).hostname;
+    return dnsName(hostname) ? hostname : null;
+  } catch {
+    return null;
+  }
+}
+
+/** What a host configured, checked once and frozen, so a later change to its arrays changes nothing here. */
+interface CallbackPolicy {
+  shapes: readonly EventsCallbackShape[];
+  open?: EventsOpenCallbacks;
+}
+
+/**
+ * Check a host's Events configuration and take a frozen copy (TIN-1369, review of the open callbacks). Throws when
+ * there is nothing to serve, when open callbacks lack `egress: "public-only"` or have an entry in `refuse` that is not
+ * a plain hostname, or, with open callbacks on, when a shape's hostname is not written as the parser writes it (else
+ * its host would take any path as an open callback) or is itself refused.
+ */
+function callbackPolicy(shapes: readonly EventsCallbackShape[], open: EventsOpenCallbacks | undefined): CallbackPolicy {
+  if (!Array.isArray(shapes)) throw new Error("MCP Events requires pinned callback shapes or open callbacks");
+  const pinned = Object.freeze(shapes.map((shape) => Object.freeze({ ...shape })));
+  if (!open) {
+    if (pinned.length === 0) throw new Error("MCP Events requires pinned callback shapes or open callbacks");
+    return Object.freeze({ shapes: pinned });
+  }
+  if (open.egress !== "public-only") throw new Error("Open callbacks need egress: \"public-only\": a fetch that cannot reach private addresses");
+  if (!Array.isArray(open.refuse)) throw new Error("Open callbacks need the hostnames to refuse");
+  const refuse = open.refuse.map((entry) => {
+    const host = canonicalHost(entry);
+    if (!host) throw new Error("Open callbacks: each refused entry must be a plain hostname");
+    return host;
+  });
+  for (const { hostname } of pinned) {
+    if (canonicalHost(hostname) !== hostname) throw new Error("Open callbacks: a pinned shape's hostname must be a lowercase ASCII DNS name");
+    if (refuse.some((own) => hostname === own || hostname.endsWith(`.${own}`))) throw new Error("Open callbacks: a pinned shape's hostname is refused");
+  }
+  return Object.freeze({ shapes: pinned, open: Object.freeze({ egress: "public-only" as const, refuse: Object.freeze(refuse) }) });
+}
+
+/** @internal The host's checked configuration, for `registerApcEvents` and `EventsEngine`. */
+export function eventsCallbackPolicy(shapes: readonly EventsCallbackShape[], open?: EventsOpenCallbacks): CallbackPolicy {
+  return callbackPolicy(shapes, open);
+}
+
+function parseCallback(raw: unknown): URL | null {
   if (typeof raw !== "string") return null;
   let url: URL;
   try {
@@ -68,14 +161,39 @@ export function checkCallback(raw: unknown, shapes: readonly EventsCallbackShape
   }
   if (url.protocol !== "https:" || url.port || url.username || url.password || url.href.length > 2048) return null;
   if (url.href.includes("#") || url.href.includes("?")) return null;
-  // The parser normalizes IPv4 spellings and brackets IPv6. A callback shape always names a DNS host.
+  // The parser normalizes IPv4 spellings and brackets IPv6. A callback always names a DNS host.
   if (/^\d+\.\d+\.\d+\.\d+$/.test(url.hostname) || url.hostname.startsWith("[") || url.hostname.endsWith(".")) return null;
+  return url;
+}
+
+function matchesShape(url: URL, shapes: readonly EventsCallbackShape[]): boolean {
   return shapes.some(({ hostname, pathPrefix, pathSuffix }) => {
     if (url.hostname !== hostname || !pathPrefix.startsWith("/") || !url.pathname.startsWith(pathPrefix)) return false;
     const suffix = url.pathname.slice(pathPrefix.length);
     const pattern = new RegExp(`^(?:${pathSuffix.source})$`, pathSuffix.flags.replace(/[gmy]/g, ""));
     return pattern.test(suffix);
-  }) ? url : null;
+  });
+}
+
+/**
+ * Use the returned URL for both the subscription key and the POST. The shapes are host configuration. With `open`,
+ * a callback outside every shape passes too when its host is public-looking and not refused, but never one on a
+ * shape's own hostname: a pinned host takes only its shape. Every callback is HTTPS on the default port, with no
+ * userinfo, query or fragment, on a DNS name (never an IP), at most 2048 characters.
+ */
+export function checkCallback(raw: unknown, shapes: readonly EventsCallbackShape[], open?: EventsOpenCallbacks): URL | null {
+  const url = parseCallback(raw);
+  if (!url) return null;
+  if (matchesShape(url, shapes)) return url;
+  if (!open || shapes.some(({ hostname }) => hostname === url.hostname)) return null;
+  const refuse = Array.isArray(open.refuse) ? open.refuse.map(canonicalHost) : [null];
+  if (open.egress !== "public-only" || refuse.some((host) => host === null)) return null;
+  return openHost(url.hostname, refuse as string[]) ? url : null;
+}
+
+/** Whether a callback passes as one of the pinned shapes (`checkCallback` with no open callbacks), as opposed to only as open. */
+export function callbackKnown(url: URL | string, shapes: readonly EventsCallbackShape[]): boolean {
+  return checkCallback(typeof url === "string" ? url : url.href, shapes) !== null;
 }
 
 function decodeSecret(raw: unknown): Uint8Array | null {
@@ -423,12 +541,12 @@ async function matchesChallenge(response: Response, challenge: string, signal: A
   }
 }
 
-/** The caller has already reserved a slot. Recheck the callback shape immediately before fetch. */
+/** The caller has already reserved a slot. Recheck the callback (shape, or open host) immediately before fetch. */
 export async function verifyCallback(
   url: string, shapes: readonly EventsCallbackShape[], bytes: Uint8Array, subscriptionId: string,
-  nowSec: number, signal: AbortSignal,
+  nowSec: number, signal: AbortSignal, open?: EventsOpenCallbacks,
 ): Promise<EventsCallbackFailure | null> {
-  const callback = checkCallback(url, shapes);
+  const callback = checkCallback(url, shapes, open);
   if (!callback) return "challenge_failed";
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), EVENTS_VERIFY_DEADLINE_MS);
@@ -479,8 +597,13 @@ export interface ApcEventsOptions {
   /** The current earliest grant or sandbox expiry in Unix milliseconds. */
   expiresAt(): number;
   shapes: readonly EventsCallbackShape[];
-  /** Spend the local and global Events verification budgets for this grant and callback host. */
-  takeSlot(scope: { kind: "verification"; principal: string; host: string }): boolean | Promise<boolean>;
+  /** Accept any public HTTPS callback besides the shapes (TIN-1369). Then `shapes` may be empty. */
+  openCallbacks?: EventsOpenCallbacks;
+  /**
+   * Spend the local and global Events verification budgets for this grant and callback host. `known` is false for a
+   * callback accepted only by `openCallbacks`: budget it apart, so open callbacks never use up the shapes' budget.
+   */
+  takeSlot(scope: { kind: "verification"; principal: string; host: string; known: boolean }): boolean | Promise<boolean>;
   /** The host's fixed product name. */
   appName: string;
   /** The HTTP request's signal, in addition to the MCP SDK's cancellation signal. Required (P3-6). */
@@ -525,13 +648,15 @@ function subscriptionId(principal: string, url: URL | null, params: Record<strin
 
 /** Install the experimental methods before connect. The host only calls this when its Events flag is on. */
 export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOptions): void {
-  if (opts.shapes.length === 0) throw new Error("MCP Events requires pinned callback shapes");
+  // Checked and copied once (review of TIN-1369): a change to the host's arrays later changes nothing here.
+  const policy = callbackPolicy(opts.shapes, opts.openCallbacks);
   if (!(opts.signal instanceof AbortSignal)) throw new Error("MCP Events requires the HTTP request's signal");
   if (!(opts.store.inflight instanceof EventsInflight)) throw new Error("MCP Events requires the Durable Object's EventsInflight");
   if (!opts.isDirect) return;
   const sdk = "server" in server ? server.server : server;
   sdk.registerCapabilities({ events: {} } as Parameters<Server["registerCapabilities"]>[0]);
-  const { principal, secretHash, store, shapes, signal: requestSignal } = opts;
+  const { principal, secretHash, store, signal: requestSignal } = opts;
+  const { shapes, open } = policy;
   const requests = new WeakSet<RequestInfo>();
   let seenWithoutRequestInfo = false;
   const pending = store.inflight.subscribes;
@@ -564,10 +689,14 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     return row;
   }
 
+  /**
+   * The grant's rows that count: a rotated secret's go, and so does a row whose callback the host no longer accepts (open
+   * callbacks turned off, a host newly refused, a shape removed): it is never delivered, so it must not hold a place.
+   */
   function sweepForGrant(now: number): EventsSubscription[] {
     store.sweep(now);
     return store.list(principal).filter((row) => {
-      if (row.grant_secret_hash === secretHash) return true;
+      if (row.grant_secret_hash === secretHash && checkCallback(row.url, shapes, open)?.href === row.url) return true;
       store.remove(principal, row.id);
       return false;
     });
@@ -577,7 +706,7 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     // The grant hash was computed before setup. Parse and normalize the key and hash it before any await.
     const params = record(raw);
     const delivery = record(params?.delivery);
-    const url = checkCallback(delivery?.url, shapes);
+    const url = checkCallback(delivery?.url, shapes, open);
     const id = subscriptionId(principal, url, params);
 
     authorize(request);
@@ -612,12 +741,15 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
     try {
       let verifiedAt = cached?.verified_at ?? -Infinity;
       if (verifiedAt + EVENTS_VERIFIED_MS < now + EVENTS_MIN_TTL_MS) {
-        const allowed = await opts.takeSlot({ kind: "verification", principal, host: url.hostname });
+        const known = callbackKnown(url, shapes);
+        const allowed = await opts.takeSlot({ kind: "verification", principal, host: url.hostname, known });
         recheck();
         if (!allowed) throw new EventsError(-32025, "Event verification limit reached", { limit: "verifications" });
-        const failure = await verifyCallback(url.href, shapes, bytes, id, Math.floor(opts.now() / 1000), signal);
+        const failure = await verifyCallback(url.href, shapes, bytes, id, Math.floor(opts.now() / 1000), signal, open);
         recheck();
-        if (failure) throw new EventsError(EVENTS_CALLBACK_ERROR, "Callback verification failed", { reason: failure });
+        // An open callback's failure gives one reason (review of TIN-1369): its four would tell anyone how an arbitrary
+        // HTTPS URL answers. A pinned client keeps the detail.
+        if (failure) throw new EventsError(EVENTS_CALLBACK_ERROR, "Callback verification failed", { reason: known ? failure : "challenge_failed" });
         verifiedAt = opts.now();
       }
       recheck();
@@ -647,7 +779,9 @@ export function registerApcEvents(server: McpServer | Server, opts: ApcEventsOpt
   function unsubscribe(raw: unknown, signal: AbortSignal) {
     authorize(signal);
     const params = record(raw);
-    const url = checkCallback(record(params?.delivery)?.url, shapes);
+    // Only a stored row is ever removed and nothing is sent, so the URL is read with the parser alone, not the host's
+    // current policy: a row stays removable after open callbacks are turned off or its host is refused (review of TIN-1369).
+    const url = parseCallback(record(params?.delivery)?.url);
     if (typeof params?.name !== "string" || !emptyArguments(argumentsOf(params)) || !url) invalidParams();
     const id = subscriptionId(principal, url, params);
     if (id) {

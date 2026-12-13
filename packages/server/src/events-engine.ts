@@ -13,9 +13,9 @@
  * 425 or 5xx gets one retry at +10 s with the same `eventId` (M6); a new pin replaces a waiting retry.
  */
 import {
-  checkCallback, deliveryRequest, eventsScheduleDue, eventsSubscriptionSummary, EVENTS_VERIFIED_MS, isRedirect,
+  callbackKnown, checkCallback, deliveryRequest, eventsCallbackPolicy, eventsScheduleDue, eventsSubscriptionSummary, EVENTS_VERIFIED_MS, isRedirect,
   newPinEventId, pinEventData,
-  type EventsCallbackShape, type EventsQueued, type EventsRow, type EventsStore, type EventsSubscription,
+  type EventsCallbackShape, type EventsOpenCallbacks, type EventsQueued, type EventsRow, type EventsStore, type EventsSubscription,
   type EventsSubscriptionSummary, type EventsWakeRow, type PinEventKind,
 } from "./events.ts";
 import { WAKE_DEFER_MAX_MS, WAKE_DEFER_MS, WAKE_SETTLE_MS } from "./wake.ts";
@@ -53,8 +53,11 @@ export interface EventsHost {
   covered(grant: string, source: string, pendingAt: number, kind: PinEventKind): boolean;
   /** A call or a wait of the agent is in flight: it will hear of the pin itself. */
   deferred(grant: string): boolean;
-  /** The global slot for one event POST, apart from Grok's counter. False or a throw prevents the POST. */
-  takeSlot(scope: "events"): boolean | Promise<boolean>;
+  /**
+   * The global slot for one event POST, apart from Grok's counter. False or a throw prevents the POST. `known` is
+   * false for a callback accepted only by open callbacks (TIN-1369): budget it apart from the shapes' POSTs.
+   */
+  takeSlot(scope: "events", callback: { known: boolean }): boolean | Promise<boolean>;
   /** Set the object's alarm again (it includes `nextDue()`). */
   arm(): Promise<void>;
   /** The page's state changed. */
@@ -66,6 +69,8 @@ export interface EventsHost {
 export interface EventsEngineOptions {
   /** The host's pinned callback shapes, as given to `registerApcEvents`. Checked again before every POST. */
   shapes: readonly EventsCallbackShape[];
+  /** The host's open callbacks, as given to `registerApcEvents` (TIN-1369). Then `shapes` may be empty. */
+  openCallbacks?: EventsOpenCallbacks;
   /**
    * The local budget every grant of this object also counts in, such as `events:<sandbox>` (I5, A4): without it each
    * new grant would bring another 200 a day. Required; it must start with `events:`.
@@ -97,6 +102,7 @@ export class EventsEngine {
   private store: EventsStore;
   private readonly host: EventsHost;
   private readonly shapes: readonly EventsCallbackShape[];
+  private readonly open: EventsOpenCallbacks | undefined;
   private readonly sharedScope: string;
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly running = new Set<Promise<void>>();
@@ -104,13 +110,15 @@ export class EventsEngine {
   private readonly grantEpochs = new Map<string, number>();
 
   constructor(store: EventsStore, host: EventsHost, options: EventsEngineOptions) {
-    if (options.shapes.length === 0) throw new Error("MCP Events requires pinned callback shapes");
     if (typeof options.sharedScope !== "string" || !/^events:./.test(options.sharedScope)) {
       throw new Error("EventsEngine needs a shared budget scope that starts with events:");
     }
     this.store = store;
     this.host = host;
-    this.shapes = options.shapes;
+    // Checked and copied once (review of TIN-1369), as registerApcEvents does.
+    const policy = eventsCallbackPolicy(options.shapes, options.openCallbacks);
+    this.shapes = policy.shapes;
+    this.open = policy.open;
     this.sharedScope = options.sharedScope;
   }
 
@@ -368,6 +376,12 @@ export class EventsEngine {
     try {
       // The local budgets are checked first; the global slot is taken before the synchronous block.
       if (!this.spend(grant, Date.now(), false)) return;
+      // Which global budget the POST draws on. The subscription's id is a hash of its URL, so the URL read here is
+      // the one the synchronous block reads again, and a callback that no longer passes asks for no slot.
+      const before = this.store.get(grant, entry.id);
+      const target = before && before.gen === entry.gen ? checkCallback(before.url, this.shapes, this.open) : null;
+      if (!target) return;
+      const known = callbackKnown(target, this.shapes);
       let allowed: boolean;
       let stopWaiting: (() => void) | undefined;
       try {
@@ -377,7 +391,7 @@ export class EventsEngine {
           stopWaiting = () => signal.removeEventListener("abort", onAbort);
         });
         aborted.catch(() => {});
-        allowed = (await Promise.race([this.host.takeSlot("events"), aborted])) === true;
+        allowed = (await Promise.race([this.host.takeSlot("events", { known }), aborted])) === true;
       } catch {
         allowed = false;
       } finally {
@@ -391,8 +405,8 @@ export class EventsEngine {
       if (!this.isCurrent(grant, entry)) return;
       const row = this.store.get(grant, entry.id);
       if (!row || row.gen !== entry.gen || !this.host.holds(grant, row.grant_secret_hash) || !this.sendable(row, now)) return;
-      const url = checkCallback(row.url, this.shapes);
-      if (!url) return;
+      const url = checkCallback(row.url, this.shapes, this.open);
+      if (!url || url.href !== target.href || callbackKnown(url, this.shapes) !== known) return;
       if (!this.host.live(grant, entry.source, entry.kind) || this.host.covered(grant, entry.source, entry.pending_at, entry.kind)) return;
       if (this.host.deferred(grant) && now - entry.pending_at < EVENTS_DEFER_MAX_MS) {
         this.requeue(grant, { ...entry, due: this.deferUntil(now, entry.pending_at) });

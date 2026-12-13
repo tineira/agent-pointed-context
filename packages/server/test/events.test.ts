@@ -6,7 +6,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { Webhook } from "standardwebhooks";
 import {
-  abortApcEventSubscribes, checkCallback, deliveryRequest, EVENTS_CALLBACK_ERROR, EVENTS_MAX_SUBS, EVENTS_MIN_TTL_MS,
+  abortApcEventSubscribes, callbackKnown, checkCallback, deliveryRequest, EVENTS_CALLBACK_ERROR, EVENTS_MAX_SUBS, EVENTS_MIN_TTL_MS,
   EVENTS_VERIFIED_MS, EVENTS_VERIFY_DEADLINE_MS, EventsInflight, isRedirect, kvEventsStore, newPinEventId, PIN_EVENT, pinEventData,
   registerApcEvents, signWebhookSync, verifyCallback, type ApcEventsOptions,
 } from "../src/events-entry.ts";
@@ -144,7 +144,7 @@ test("SDK 1.32.1 advertises and serves all three events methods over web-standar
   const identity = JSON.stringify([principal, callback(), PIN_EVENT, {}]);
   assert.equal(sub.id, `sub_${createHash("sha256").update(identity).digest("hex").slice(0, 16)}`);
   assert.equal(sub.refreshBefore, new Date(f.state.now + EVENTS_VERIFIED_MS).toISOString());
-  assert.deepEqual(scope.mock.calls[0]?.arguments, [{ kind: "verification", principal, host }]);
+  assert.deepEqual(scope.mock.calls[0]?.arguments, [{ kind: "verification", principal, host, known: true }]);
   assert.equal(fetcher.mock.callCount(), 1);
   assert.deepEqual(f.store.get(principal, sub.id)?.secret_bytes, Uint8Array.from(signingBytes()));
   const raw = f.kv.get(`events_sub:${principal}:${sub.id}`)!;
@@ -162,6 +162,8 @@ test("SDK 1.32.1 advertises and serves all three events methods over web-standar
 test("empty shapes throw and only a Direct grant advertises or routes Events", async (t) => {
   const f = fixture(t);
   assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [] }), /requires pinned callback/);
+  assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [], openCallbacks: { egress: "public-only" } as never }), /refuse/);
+  assert.doesNotThrow(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, shapes: [], openCallbacks: { egress: "public-only", refuse: [] } }));
   const dock = { isDirect: false };
   const init = { protocolVersion, capabilities: {}, clientInfo: { name: "openai-mcp", version: "1" } };
   assert.deepEqual((await f.call("initialize", init, dock)).result,
@@ -593,4 +595,100 @@ test("registerApcEvents requires the HTTP request's signal", (t) => {
   const f = fixture(t);
   const { signal: _signal, ...noSignal } = f.opts;
   assert.throws(() => registerApcEvents(new McpServer({ name: "test", version: "1" }), noSignal as ApcEventsOptions), /signal/);
+});
+
+test("open callbacks (TIN-1369): any public HTTPS host passes, never a local, reserved or refused one, nor a shape's host off its shape", () => {
+  const open = { egress: "public-only" as const, refuse: ["apc.tineira.com", "Pulse.APC.tineira.com"] };
+  const path = "/mcp/events/abc";
+  for (const value of ["https://hooks.client.example.org/mcp/events/abc", "https://a.b.co/x", "https://café.example.com/hook",
+    `https://${host}${prefix}${"a".repeat(32)}`, "https://xn--fiqs8s.xn--fiqz9s/hook"]) {
+    assert.ok(checkCallback(value, shapes, open), value);
+  }
+  for (const value of [`https://localhost${path}`, `https://hooks${path}`, `https://a.localhost${path}`, `https://printer.local${path}`,
+    `https://db.internal${path}`, `https://x.test${path}`, `https://x.example${path}`, `https://x.invalid${path}`, `https://x.home.arpa${path}`,
+    `https://abc.onion${path}`, `https://nas.lan${path}`, `https://apc.tineira.com${path}`, `https://dock.apc.tineira.com${path}`,
+    `https://pulse.apc.tineira.com${path}`, `https://under_score.example.org${path}`, `https://a.123${path}`, `https://a.b1${path}`,
+    `https://${host}/other${path}`, `https://${host}${prefix}short`, `http://hooks.client.example.org${path}`,
+    `https://hooks.client.example.org:8443${path}`, `https://u@hooks.client.example.org${path}`, `https://hooks.client.example.org${path}?a=1`,
+    `https://hooks.client.example.org${path}#x`, `https://hooks.client.example.org.${path}`, `https://127.0.0.1${path}`, `https://[::1]${path}`,
+    `https://${"a".repeat(64)}.example.org${path}`, `https://x.alt${path}`, `https://kubernetes.default.svc${path}`, `https://db.cluster${path}`,
+    `https://x.localdomain${path}`,
+  ]) assert.equal(checkCallback(value, shapes, open), null, value);
+  // Without egress: "public-only", or with a refused entry that is not a plain hostname, no open callback passes.
+  for (const bad of [{ refuse: [] }, { egress: "any", refuse: [] }, { egress: "public-only", refuse: ["apc.tineira.com."] }, { egress: "public-only", refuse: [""] }]) {
+    assert.equal(checkCallback("https://hooks.client.example.org/a", shapes, bad as never), null, JSON.stringify(bad));
+  }
+  // Without open callbacks, nothing outside the shapes passes.
+  assert.equal(checkCallback("https://hooks.client.example.org/mcp/events/abc", shapes), null);
+  assert.equal(callbackKnown(new URL(callback()), shapes), true);
+  assert.equal(callbackKnown(new URL("https://hooks.client.example.org/a"), shapes), false);
+  for (const variant of [`${callback()}?x=1`, `${callback()}#x`, callback().replace("https://", "https://u@"), callback().replace("https:", "http:")]) {
+    assert.equal(callbackKnown(variant, shapes), false, variant);
+  }
+});
+
+test("open callbacks: an open subscribe asks for an open slot, is verified and stored; refused hosts never reach fetch", async (t) => {
+  const open = { egress: "public-only" as const, refuse: ["apc.tineira.com"] };
+  const slots: unknown[] = [];
+  const f = fixture(t, { shapes: [], openCallbacks: open, takeSlot: (scope) => (slots.push(scope), true) });
+  const urls: string[] = [];
+  mockFetch(t, async (url, init) => (urls.push(String(url)), echo(init)));
+  const target = "https://hooks.client.example.org/mcp/events/abc";
+  const sub = subscribed(await f.call("events/subscribe", params(target)));
+  assert.deepEqual(slots, [{ kind: "verification", principal, host: "hooks.client.example.org", known: false }]);
+  assert.deepEqual(urls, [target]);
+  assert.equal(f.store.get(principal, sub.id)?.url, target);
+  for (const refused of ["https://dock.apc.tineira.com/hook", "https://localhost/hook", "https://router.lan/hook"]) {
+    assertError(await f.call("events/subscribe", params(refused)), -32602);
+  }
+  assert.equal(slots.length, 1);
+  assert.equal(urls.length, 1);
+  assert.deepEqual((await f.call("events/unsubscribe", { name: PIN_EVENT, arguments: {}, delivery: { url: target } })).result, {});
+});
+
+test("open callbacks: verifyCallback rechecks the open host before fetch", async (t) => {
+  const fetcher = mockFetch(t, async (_url, init) => echo(init));
+  const signal = new AbortController().signal;
+  const now = Math.floor(Date.now() / 1000);
+  assert.equal(await verifyCallback("https://hooks.client.example.org/a", shapes, signingBytes(), "sub_x", now, signal), "challenge_failed");
+  assert.equal(await verifyCallback("https://apc.tineira.com/a", shapes, signingBytes(), "sub_x", now, signal, { egress: "public-only", refuse: ["apc.tineira.com"] }), "challenge_failed");
+  assert.equal(fetcher.mock.callCount(), 0);
+  assert.equal(await verifyCallback("https://hooks.client.example.org/a", shapes, signingBytes(), "sub_x", now, signal, { egress: "public-only", refuse: [] }), null);
+  assert.equal(fetcher.mock.callCount(), 1);
+});
+
+test("open callbacks: the configuration is checked once and frozen; a bad one throws at registration", (t) => {
+  const f = fixture(t);
+  const make = (more: Partial<ApcEventsOptions>) => () => registerApcEvents(new McpServer({ name: "test", version: "1" }), { ...f.opts, ...more });
+  const ok = { egress: "public-only" as const, refuse: ["apc.tineira.com"] };
+  assert.throws(make({ openCallbacks: { refuse: [] } as never }), /egress/);
+  for (const entry of ["apc.tineira.com.", "https://apc.tineira.com", " apc.tineira.com", "*.apc.tineira.com", "", "apc.tineira.com:443", "localhost", 7]) {
+    assert.throws(make({ openCallbacks: { egress: "public-only", refuse: [entry as string] } }), /plain hostname/, String(entry));
+  }
+  assert.doesNotThrow(make({ openCallbacks: { egress: "public-only", refuse: ["APC.Tineira.com", "café.example.org"] } }));
+  assert.throws(make({ openCallbacks: ok, shapes: [{ ...shapes[0]!, hostname: "Connectors.api.openai.com" }] }), /lowercase/);
+  assert.throws(make({ openCallbacks: { egress: "public-only", refuse: ["openai.com"] } }), /is refused/);
+  // Pinned-only hosts keep their shapes as given.
+  assert.doesNotThrow(make({ shapes: [{ ...shapes[0]!, hostname: "Connectors.api.openai.com" }] }));
+});
+
+test("open callbacks: an open callback's failed verification gives one reason; a pinned one keeps the detail", async (t) => {
+  const f = fixture(t, { openCallbacks: { egress: "public-only", refuse: [] } });
+  mockFetch(t, async () => new Response("nope", { status: 500 }));
+  assertError(await f.call("events/subscribe", params("https://hooks.client.example.org/a")), EVENTS_CALLBACK_ERROR, { reason: "challenge_failed" });
+  assertError(await f.call("events/subscribe", params()), EVENTS_CALLBACK_ERROR, { reason: "http_error" });
+});
+
+test("open callbacks: after they are turned off, an open row still unsubscribes and no longer holds a place", async (t) => {
+  const open = { egress: "public-only" as const, refuse: [] };
+  const f = fixture(t, { openCallbacks: open });
+  mockFetch(t, async (_url, init) => echo(init));
+  const targets = [1, 2, 3].map((n) => `https://hooks.client.example.org/${n}`);
+  for (const target of targets) subscribed(await f.call("events/subscribe", params(target)));
+  assertError(await f.call("events/subscribe", params()), -32025, { limit: "subscriptions", max: EVENTS_MAX_SUBS });
+  // Rolled back to the shapes only: the first open row unsubscribes, the rest stop counting.
+  const closed = { openCallbacks: undefined };
+  assert.deepEqual((await f.call("events/unsubscribe", { name: PIN_EVENT, arguments: {}, delivery: { url: targets[0] } }, closed)).result, {});
+  subscribed(await f.call("events/subscribe", params(), closed));
+  assert.deepEqual(f.store.list(principal).map((row) => row.url), [callback()]);
 });
